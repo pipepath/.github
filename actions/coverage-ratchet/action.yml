@@ -1,0 +1,59 @@
+name: Coverage ratchet
+description: >-
+  Compares the Vitest coverage summary of the current checkout with the one of the base commit, per
+  group (the repository, each critical prefix such as src/, and each packages/<id>/), and fails when
+  any metric (statements, branches, functions, lines) drops. The caller runs its own tests, and the
+  base commit's tests, and passes the paths; this action only compares and writes the job summary.
+  It needs Node 24 on the PATH (the caller's setup-node) and reads nothing but the two summaries.
+inputs:
+  current-summary:
+    description: Path of the current coverage/coverage-summary.json.
+    required: false
+    default: coverage/coverage-summary.json
+  current-root:
+    description: >-
+      Directory the paths inside the current summary are relative to (the checkout Vitest ran in).
+      Defaults to the workspace.
+    required: false
+    default: ${{ github.workspace }}
+  base-summary:
+    description: Path of the base commit's coverage-summary.json.
+    required: true
+  base-root:
+    description: Directory of the base checkout Vitest ran in for the base summary.
+    required: true
+  allow-missing-base:
+    description: >-
+      'true' lets the check pass when the base summary does not exist (bootstrap: the base has no
+      test setup yet). Default 'false' fails closed.
+    required: false
+    default: 'false'
+  critical-prefixes:
+    description: >-
+      Paths relative to the repository root, comma or newline separated, measured apart from the
+      repository total (a folder such as src/lib/ or a single file). Default src/. Use 'none' for no
+      critical group (the whole repository is one group).
+    required: false
+    default: src/
+runs:
+  using: composite
+  steps:
+    - name: Coverage ratchet
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        CURRENT: ${{ inputs.current-summary }}
+        CURRENT_ROOT: ${{ inputs.current-root }}
+        BASE: ${{ inputs.base-summary }}
+        BASE_ROOT: ${{ inputs.base-root }}
+        ALLOW_MISSING_BASE: ${{ inputs.allow-missing-base }}
+        CRITICAL_PREFIXES: ${{ inputs.critical-prefixes }}
+      run: |
+        major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+        if [ "$major" -lt 24 ]; then
+          echo "::error::coverage-ratchet needs Node 24 or newer on the PATH (found major $major): run actions/setup-node first."
+          exit 1
+        fi
+        args=(--current "$CURRENT" --current-root "$CURRENT_ROOT" --base "$BASE" --base-root "$BASE_ROOT" --critical-prefixes "$CRITICAL_PREFIXES")
+        if [ "$ALLOW_MISSING_BASE" = "true" ]; then args+=(--allow-missing-base); fi
+        node "$ACTION_DIR/src/ratchet.ts" "${args[@]}"

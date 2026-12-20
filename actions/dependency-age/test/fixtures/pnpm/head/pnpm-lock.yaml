@@ -1,0 +1,58 @@
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.8.2
+        version: 12.8.2
+
+packages:
+
+  pnpm@12.8.2:
+    resolution: {integrity: sha512-x}
+
+snapshots:
+
+  pnpm@12.8.2: {}
+---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      left-pad:
+        specifier: 1.3.0
+        version: 1.3.0
+      '@pipepath/ui':
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  '@pipepath/ui@1.1.0':
+    resolution: {integrity: sha512-x, tarball: https://npm.pkg.github.com/download/@pipepath/ui/1.1.0/f96530dd6a4a200044e030cda5bee459c47105f4}
+
+  left-pad@1.3.0:
+    resolution: {integrity: sha512-x, tarball: https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz}
+
+  fresh-pkg@2.1.0:
+    resolution: {integrity: sha512-x}
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-x}
+
+snapshots:
+
+  '@pipepath/ui@1.1.0': {}
+
+  left-pad@1.3.0: {}
+
+  fresh-pkg@2.1.0: {}
+
+  is-odd@3.0.1: {}
+

@@ -1,0 +1,77 @@
+name: Dependency age gate
+description: >-
+  Fails when a pull request or push adds or changes a third-party dependency in pnpm-lock.yaml or
+  package-lock.json that was published less than 14 days ago. @pipepath/* packages resolved from
+  GitHub Packages are exempt. The action checks out the repository itself, resolves the base commit
+  (pull request base, or the previous tip on push; it fails closed when it cannot), installs its own
+  pinned dependencies with --ignore-scripts and reads only the lockfile, .npmrc, package.json and
+  pnpm-workspace.yaml of the repository, plus the public npm registry.
+inputs:
+  lockfile:
+    description: >-
+      Lockfile to check, relative to the repository root: pnpm-lock.yaml or package-lock.json.
+      Empty (default) picks the only one the repository has and fails when it has none or both.
+    required: false
+    default: ''
+  allow-missing-base-lockfile:
+    description: >-
+      'true' lets the base commit lack the lockfile (a new lockfile, or a switch of package manager):
+      then every entry of the head lockfile is checked. Default 'false' fails closed.
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Base commit (pull request base, or previous tip of the branch)
+      id: base
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        BEFORE: ${{ github.event.before }}
+      run: |
+        case "$EVENT" in
+          pull_request) base="$PR_BASE" ;;
+          push) base="$BEFORE" ;;
+          *)
+            echo "::error::dependency-age runs on pull_request and push only (got $EVENT): failing closed."
+            exit 1
+            ;;
+        esac
+        if [[ ! "$base" =~ ^[0-9a-f]{40}$ ]] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+          echo "::error::no base commit for $EVENT (push without a previous tip, or a malformed event): failing closed."
+          exit 1
+        fi
+        if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+          echo "::error::the base commit $base is not in the fetched history (force push?): failing closed."
+          exit 1
+        fi
+        echo "sha=$base" >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version: 24.21.0
+        package-manager-cache: false
+    - name: Install the gate's own dependencies (lockfile in the action, no install scripts)
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+      run: npm ci --prefix "$ACTION_DIR" --ignore-scripts --no-audit --no-fund
+    - name: Dependency age (14 days)
+      shell: bash
+      env:
+        ACTION_DIR: ${{ github.action_path }}
+        BASE_SHA: ${{ steps.base.outputs.sha }}
+        LOCKFILE: ${{ inputs.lockfile }}
+        ALLOW_MISSING: ${{ inputs.allow-missing-base-lockfile }}
+      run: |
+        pattern='^dependency-age: [0-9]+ lockfile entries added since .*, all at least 14 days old\.$'
+        args=(--base "$BASE_SHA")
+        if [ -n "$LOCKFILE" ]; then args+=(--lockfile "$LOCKFILE"); fi
+        if [ "$ALLOW_MISSING" = "true" ]; then args+=(--allow-missing-base-lockfile); fi
+        out=$(node "$ACTION_DIR/src/main.ts" "${args[@]}")
+        echo "$out"
+        grep -Eq "$pattern" <<< "$out"
