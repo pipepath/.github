@@ -16,7 +16,8 @@ def human_docs(root):
     if docs_dir.is_dir():
         for p in docs_dir.rglob("*.md"):
             rel = p.relative_to(root)
-            if rel.parts[:2] == ("docs", "superpowers") or rel == Path("docs/README.md"):
+            # docs/upstream/ holds a fork's third-party docs in their original language and shape.
+            if rel.parts[:2] in (("docs", "superpowers"), ("docs", "upstream")) or rel == Path("docs/README.md"):
                 continue
             out.append(rel)
     for p in root.glob("*/README.md"):
@@ -34,6 +35,11 @@ def check_files(root, report):
     if len([p for p in human_docs(root) if p != Path(GLOSSARY)]) >= 2 and not (root / GLOSSARY).is_file():
         report.add("files", "FAIL", GLOSSARY, "required once the repository has two or more human docs")
 
+
+# Phase switch: False reports README section problems as warnings, True as failures.
+README_SECTIONS_REQUIRED = False
+README_SECTIONS = ["## Qué es", "## Por qué existe", "## Cómo funciona en 30 segundos", "## Estado", "## Qué leer",
+                   "## Cómo empezar"]
 
 README_WARN, README_FAIL = 120, 240
 DOC_WARN, DOC_FAIL = 150, 300
@@ -112,6 +118,34 @@ def check_first_line(root, report):
         if text is not None and not _first_paragraph_ok(text):
             report.add("first-line", "FAIL", str(rel),
                        "needs an H1 followed by one plain paragraph saying what it is and for whom")
+
+
+def check_readme_sections(root, report, required=None):
+    """The root README has the index H2 sections in order; other H2 sections may sit between them."""
+    if required is None:
+        required = README_SECTIONS_REQUIRED
+    root = Path(root)
+    rules = root / "org-rules"
+    if rules.is_dir() and not rules.is_symlink():
+        return
+    text = read(root, "README.md", report) if present(root, "README.md") else None
+    if text is None:
+        return
+    headings = [l.strip() for l in strip_code(_no_comments(text)).splitlines() if l.startswith("## ")]
+    level = "FAIL" if required else "WARN"
+    missing = [h for h in README_SECTIONS if h not in headings]
+    if missing:
+        report.add("readme-sections", level, "README.md", "missing sections: %s"
+                   % ", ".join("'%s'" % h for h in missing))
+    last = -1
+    for h in README_SECTIONS:
+        if h not in headings:
+            continue
+        pos = headings.index(h)
+        if pos < last:
+            report.add("readme-sections", level, "README.md", "section '%s' is out of order; the order is: %s"
+                       % (h, ", ".join(x[3:] for x in README_SECTIONS)))
+        last = max(last, pos)
 
 
 PEOPLE, AGENTS = "## Para personas", "## Para agentes e implementación"

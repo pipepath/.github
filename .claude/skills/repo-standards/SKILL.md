@@ -29,6 +29,13 @@ todos los repos. El verificador (`verify.py`, en esta carpeta) comprueba la regl
   cuentan las carpetas `docs/`, `org-rules/`, `logs/`, `knowledge/`, `node_modules/` ni las que
   empiezan con punto.
 - **Enlaces:** los enlaces y anclas internos tienen que existir.
+- **Secciones del README (`readme-sections`):** el README de la raíz tiene, en este orden, `## Qué es`,
+  `## Por qué existe`, `## Cómo funciona en 30 segundos`, `## Estado`, `## Qué leer` y `## Cómo empezar`.
+  Puede sumar otras secciones entre ellas. Avisa (WARN) si falta alguna o está fuera de orden; el
+  interruptor de fase `README_SECTIONS_REQUIRED` lo pasa a FAIL. Quedan exentos los repos con `org-rules/`.
+- **Documentos de upstream de un fork:** lo que está en `docs/upstream/` no cuenta como documento para
+  personas: no se les aplica el largo, la primera línea, el vocabulario de proceso ni los diagramas, y no
+  hace falta listarlos en el mapa. Los enlaces hacia ellos sí se revisan.
 - **Diagramas Mermaid:** como máximo 2 por documento y 12 nodos por diagrama. Se cuentan los nodos de
   `flowchart` y `graph` (ids de nodo) y los participantes de `sequenceDiagram`; los otros tipos de
   diagrama no se cuentan por nodos.
@@ -121,6 +128,67 @@ todos los repos. El verificador (`verify.py`, en esta carpeta) comprueba la regl
   clave exacta `<archivo>/<job>` figura en `.github/standards-allow.yml` con motivo; reescribirlo en
   estilo de bloque es la salida preferida.
 
+- **Herramientas comunes (`shared-tools`):** los repos usan las acciones de `pipepath/.github/actions/`
+  y no copias propias. Avisa (WARN; el interruptor `SHARED_TOOLS_REQUIRED` lo pasa a FAIL) si existe
+  `scripts/ci/dependency-age.ts` o `scripts/ci/coverage-ratchet.ts`; si el repo tiene `pnpm-lock.yaml` o
+  `package-lock.json` y su `ci.yml` no tiene un job `dependency-age` que use
+  `pipepath/.github/actions/dependency-age@<sha> # <versión>`; o si algún `uses:` de una acción común en un
+  workflow de primer nivel tiene un SHA distinto del que fija `standards.yml` para el workflow central.
+  Quedan exentos los repos con `org-rules/` y el repo `.github`, que usa sus acciones de forma local.
+
+### Acciones comunes
+
+Lo que es igual en todos los repos vive como acción compuesta en `pipepath/.github/actions/` (reglas 14 y
+16) y no se copia al repo. Cada `uses:` se fija al mismo SHA que el workflow central de `standards.yml`,
+con el comentario `# set by /sync-repos`; `/sync-repos` mueve los dos juntos. Un cambio en una acción se
+distribuye con una versión nueva de este skill.
+
+- **`dependency-age`** (regla 16): un job propio en `ci.yml`, dentro de `required.needs`, con un solo paso.
+  La acción hace su checkout, calcula la base (la del PR o el commit anterior del push) y falla cerrado si
+  no puede.
+
+  ```yaml
+  dependency-age:
+    runs-on: <expresión canónica>
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: pipepath/.github/actions/dependency-age@<sha> # set by /sync-repos
+        # with: { lockfile: package-lock.json }            # si el repo tiene los dos lockfiles
+        # with: { allow-missing-base-lockfile: 'true' }    # solo en el PR que crea o cambia de lockfile
+  ```
+
+  En local, antes de abrir el PR, desde la raíz del repo y con un checkout de `pipepath/.github` en `$GH`:
+
+  ```bash
+  npm ci --prefix "$GH/actions/dependency-age" --ignore-scripts --no-audit --no-fund
+  node "$GH/actions/dependency-age/src/main.ts" --base origin/main
+  ```
+
+- **`coverage-ratchet`** (regla 10): un paso del job que corre las pruebas, después de generar la
+  cobertura del PR y la de la base. Necesita Node 24 en el `PATH`.
+
+  ```yaml
+  - uses: pipepath/.github/actions/coverage-ratchet@<sha> # set by /sync-repos
+    with:
+      base-summary: ${{ runner.temp }}/base/coverage/coverage-summary.json
+      base-root: ${{ runner.temp }}/base
+      critical-prefixes: src/lib/, src/config/   # por defecto src/; none deja un solo grupo
+  ```
+
+Lo que describe un servicio concreto (rutas, bindings, hosts, smoke tests, `openapi-lint`, `dist-digest`)
+sigue en `scripts/ci/` del repo.
+
+### Convenciones para repos nuevos
+
+Las plantillas las traen; los repos que existían el 2026-12-20 no se renombran (regla 14).
+
+- Pruebas unitarias y de integración en `test/`, end-to-end en `e2e/`.
+- Un solo workflow de despliegue, `.github/workflows/deploy.yml`, con los jobs `preview` y `production`.
+- Scripts de CI propios en `scripts/ci/`.
+- TypeScript con pnpm (`packageManager` común) y Node de `.nvmrc` común (regla 16).
+
 ### Ficha del catálogo
 
 Cada repo se describe en una ficha de catálogo: `catalog.mdoc` en la raíz, o uno o más `catalog/*.mdoc`
@@ -152,7 +220,8 @@ entre líneas `---`.
 3. Lista en `docs/README.md` cada documento para personas, glosario y READMEs de componente incluidos.
 4. En `ci.yml`, reemplaza el job `test` de relleno (su comando está marcado `PLACEHOLDER`) por los jobs
    que correspondan y agrégalos a `required.needs`. Conserva el runner canónico, las acciones fijadas
-   por SHA con su comentario de versión, el job `gitleaks` y el job `required`.
+   por SHA con su comentario de versión, el job `dependency-age`, el job `gitleaks` y el job `required`.
+   Si el repo mide cobertura, usa la acción `coverage-ratchet` (sección «Acciones comunes»).
 5. El SHA del workflow central en `standards.yml` lo fija `/sync-repos`; no lo edites a mano.
 6. Verifica (siguiente sección) y corrige hasta que no haya FAIL.
 
