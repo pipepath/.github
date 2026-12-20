@@ -1,7 +1,7 @@
-import type { LockEntry } from './core.ts';
+import type { AgeProblem, LockEntry } from './core.ts';
 
 /**
- * One kind of lockfile the gate can read. To support another one (for example `go.sum`), add a
+ * One kind of lockfile the gate can read. To support another one (for example `yarn.lock`), add a
  * module that exports a reader and list it in `READERS`; `main` and the age check do not change.
  */
 export interface LockfileReader {
@@ -12,6 +12,16 @@ export interface LockfileReader {
    * from somewhere the age check does not look at (registry overrides). Read before anything else.
    */
   configProblems(headDir: string): string[];
+  /**
+   * Entries of the head lockfile that are new or changed against the base; `addedEntries` of
+   * `core.ts` when absent.
+   */
+  added?(base: LockEntry[], head: LockEntry[]): LockEntry[];
+  /**
+   * The age (and integrity) check of this lockfile's ecosystem; `checkAges` over the npm registry
+   * when absent. Receives the main clock.
+   */
+  check?(entries: LockEntry[], now: Date): Promise<AgeProblem[]>;
   /** Opens the head checkout once; the returned parser reads both the base and the head lockfile. */
   open(headDir: string): {
     /** Registry entries of a lockfile's text. Throws on anything the package manager could read differently. */

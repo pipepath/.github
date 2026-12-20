@@ -1,16 +1,21 @@
 name: Dependency age gate
 description: >-
-  Fails when a pull request or push adds or changes a third-party dependency in pnpm-lock.yaml or
-  package-lock.json that was published less than 14 days ago. @pipepath/* packages resolved from
-  GitHub Packages are exempt. The action checks out the repository itself, resolves the base commit
+  Fails when a pull request or push adds or changes a third-party dependency in pnpm-lock.yaml,
+  package-lock.json or go.sum that was published less than 14 days ago. For go.sum the age is when
+  the version entered the Go checksum database (not the author-controlled commit time of the tag),
+  and every go.sum hash must equal the checksum database's. @pipepath/* packages resolved
+  from GitHub Packages and github.com/pipepath/* Go modules are exempt. The action checks out the repository itself, resolves the base commit
   (pull request base, or the previous tip on push; it fails closed when it cannot), installs its own
   pinned dependencies with --ignore-scripts and reads only the lockfile, .npmrc, package.json and
-  pnpm-workspace.yaml of the repository, plus the public npm registry.
+  pnpm-workspace.yaml of the repository, plus the public npm registry (and the Go module index and checksum database, index.golang.org and sum.golang.org, for go.sum).
 inputs:
   lockfile:
     description: >-
-      Lockfile to check, relative to the repository root: pnpm-lock.yaml or package-lock.json.
-      Empty (default) picks the only one the repository has and fails when it has none or both.
+      Lockfile to check, relative to the repository root: pnpm-lock.yaml, package-lock.json, or the
+      path of a go.sum (for example services/api/go.sum). Empty (default) picks the only pnpm-lock.yaml
+      or package-lock.json the repository has and fails when it has none or both; a root go.sum is
+      picked only when the repository has neither, so name a go.sum here to check it next to a
+      JavaScript lockfile.
     required: false
     default: ''
   allow-missing-base-lockfile:

@@ -3,7 +3,9 @@ import { join } from 'node:path';
 
 /** Supply-chain rule (org rule 16): every version a change adds is at least this old. */
 export const MIN_AGE_DAYS = 14;
-const DAY = 86_400_000;
+export const DAY = 86_400_000;
+/** How long one registry or proxy request may take. */
+export const REQUEST_TIMEOUT_MS = 15_000;
 export const NPM_REGISTRY = 'https://registry.npmjs.org';
 export const GITHUB_PACKAGES = 'https://npm.pkg.github.com';
 
@@ -29,6 +31,8 @@ export interface LockEntry {
    * `resolved` and `integrity`): the age is checked, the bytes are not pinned by the lockfile.
    */
   unpinned?: true;
+  /** `go.sum` hashes of a module version: the source line and the `/go.mod` line, each when present. */
+  goSum?: { source?: string; mod?: string };
 }
 
 /** What the registry says about one package: version -> publish date, and version -> `dist.integrity`. */
@@ -97,7 +101,7 @@ export interface AgeProblem {
 }
 
 /** At most `n` calls of the returned function run at once; the rest wait their turn. */
-function limit(n: number) {
+export function limit(n: number) {
   let active = 0;
   const queue: (() => void)[] = [];
   return async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -114,7 +118,7 @@ function limit(n: number) {
 }
 
 /** Registry lookups that run at once: a first lockfile can add hundreds of packages. */
-const LOOKUPS_AT_ONCE = 8;
+export const LOOKUPS_AT_ONCE = 8;
 
 export async function checkAges(
   entries: LockEntry[],
@@ -182,11 +186,17 @@ export async function checkAges(
 
 const MAX_BODY = 64 * 1024 * 1024;
 
-class BodyTooLargeError extends Error {}
+export class BodyTooLargeError extends Error {}
 
-async function readCapped(response: Response, name: string): Promise<string> {
-  const tooBig = () => new BodyTooLargeError(`${name}: the registry response is over 64 MiB`);
-  if (Number(response.headers.get('content-length') ?? 0) > MAX_BODY) throw tooBig();
+export async function readCapped(
+  response: Response,
+  name: string,
+  max: number = MAX_BODY,
+  what = 'the registry response',
+): Promise<string> {
+  const tooBig = () =>
+    new BodyTooLargeError(`${name}: ${what} is over ${max / (1024 * 1024)} MiB`);
+  if (Number(response.headers.get('content-length') ?? 0) > max) throw tooBig();
   const chunks: Uint8Array[] = [];
   let size = 0;
   if (response.body !== null) {
@@ -195,7 +205,7 @@ async function readCapped(response: Response, name: string): Promise<string> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_BODY) {
+      if (size > max) {
         await reader.cancel();
         throw tooBig();
       }
@@ -229,7 +239,7 @@ export function registryLookup(
     try {
       const response = await fetch(`${base}/${name.replace('/', '%2F')}`, {
         headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (
         base !== registry &&

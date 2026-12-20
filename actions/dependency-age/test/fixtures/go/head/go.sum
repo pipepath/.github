@@ -1,0 +1,10 @@
+github.com/google/uuid v1.6.0 h1:ca978112ca1bbdcafac231b39a23dc4da786eff8147=
+github.com/google/uuid v1.6.0/go.mod h1:3e23e8160039594a33894f6564e1b1348bbd7a0088d=
+golang.org/x/text v0.14.0 h1:3e45244e6b77ad29f3f64192244487df9f0cabcfd54=
+golang.org/x/text v0.14.0/go.mod h1:4a571d9f26cca2198f6ea7f55a81fd7458dcf1f9295=
+github.com/BurntSushi/toml v1.3.2 h1:a60e552df97a846fed04ac2eb7328fa5c3d40680a0d=
+golang.org/x/mod v0.14.0/go.mod h1:b21f03e91fb7eb7867afac14a37129853d1b8f40e61=
+github.com/pipepath/internal-lib v1.0.0 h1:1346784296905ffe94e5e3d25c794c3e0e26bcc1003=
+golang.org/x/net v0.0.0-20240101000000-abcdef123456 h1:3157bf3ba4284cba1e7b8cc093ad6755e1a8359af68=
+github.com/docker/distribution v2.8.3+incompatible h1:0262fc0c94cbc7cceaae2185da0a3891c59fdc23b25=
+github.com/google/fresh-mod v1.0.0 h1:6374f2c0ddb01e7478cd19769fd533e867d07483148=
