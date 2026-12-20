@@ -4,6 +4,8 @@ import { join } from 'node:path';
 /** Supply-chain rule (org rule 16): every version a change adds is at least this old. */
 export const MIN_AGE_DAYS = 14;
 const DAY = 86_400_000;
+/** How long one registry or proxy request may take. */
+export const REQUEST_TIMEOUT_MS = 15_000;
 export const NPM_REGISTRY = 'https://registry.npmjs.org';
 export const GITHUB_PACKAGES = 'https://npm.pkg.github.com';
 
@@ -29,6 +31,11 @@ export interface LockEntry {
    * `resolved` and `integrity`): the age is checked, the bytes are not pinned by the lockfile.
    */
   unpinned?: true;
+  /**
+   * Set when the registry is asked about this exact version (Go: one proxy request per
+   * module@version) instead of once per name (npm: one packument with every version).
+   */
+  perVersion?: true;
 }
 
 /** What the registry says about one package: version -> publish date, and version -> `dist.integrity`. */
@@ -40,7 +47,7 @@ export interface PackageInfo {
  * Registry facts of one package. The integrity map ties the checked publish date to the
  * installed bytes: a version only passes when the lockfile integrity is the published one.
  */
-export type Lookup = (name: string) => Promise<PackageInfo>;
+export type Lookup = (name: string, version?: string) => Promise<PackageInfo>;
 
 export const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const STABLE = /^\d+\.\d+\.\d+$/;
@@ -124,13 +131,14 @@ export async function checkAges(
 ): Promise<AgeProblem[]> {
   const cutoff = now.getTime() - minDays * DAY;
   const cache = new Map<string, Promise<PackageInfo>>();
+  const keyOf = (e: LockEntry) => (e.perVersion === true ? `${e.name}\0${e.version}` : e.name);
   const gate = limit(LOOKUPS_AT_ONCE);
   // Start every lookup now; a failure surfaces, in lockfile order, where the entry is judged.
   for (const entry of entries) {
-    if (entry.firstParty || entry.registry === false || cache.has(entry.name)) continue;
-    const pending = gate(() => lookup(entry.name));
+    if (entry.firstParty || entry.registry === false || cache.has(keyOf(entry))) continue;
+    const pending = gate(() => lookup(entry.name, entry.perVersion === true ? entry.version : undefined));
     pending.catch(() => undefined);
-    cache.set(entry.name, pending);
+    cache.set(keyOf(entry), pending);
   }
   const problems: AgeProblem[] = [];
   for (const entry of entries) {
@@ -144,7 +152,7 @@ export async function checkAges(
       });
       continue;
     }
-    const info = await (cache.get(entry.name) as Promise<PackageInfo>);
+    const info = await (cache.get(keyOf(entry)) as Promise<PackageInfo>);
     const published = info.time[entry.version] ?? null;
     const date = published === null ? Number.NaN : Date.parse(published);
     if (published !== null && Number.isNaN(date)) {
@@ -182,11 +190,17 @@ export async function checkAges(
 
 const MAX_BODY = 64 * 1024 * 1024;
 
-class BodyTooLargeError extends Error {}
+export class BodyTooLargeError extends Error {}
 
-async function readCapped(response: Response, name: string): Promise<string> {
-  const tooBig = () => new BodyTooLargeError(`${name}: the registry response is over 64 MiB`);
-  if (Number(response.headers.get('content-length') ?? 0) > MAX_BODY) throw tooBig();
+export async function readCapped(
+  response: Response,
+  name: string,
+  max: number = MAX_BODY,
+  what = 'the registry response',
+): Promise<string> {
+  const tooBig = () =>
+    new BodyTooLargeError(`${name}: ${what} is over ${max / (1024 * 1024)} MiB`);
+  if (Number(response.headers.get('content-length') ?? 0) > max) throw tooBig();
   const chunks: Uint8Array[] = [];
   let size = 0;
   if (response.body !== null) {
@@ -195,7 +209,7 @@ async function readCapped(response: Response, name: string): Promise<string> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > MAX_BODY) {
+      if (size > max) {
         await reader.cancel();
         throw tooBig();
       }
@@ -229,7 +243,7 @@ export function registryLookup(
     try {
       const response = await fetch(`${base}/${name.replace('/', '%2F')}`, {
         headers: { accept: 'application/json' },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (
         base !== registry &&

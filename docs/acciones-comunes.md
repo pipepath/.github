@@ -6,7 +6,7 @@ Cada repositorio las llama desde su `ci.yml`, fijadas por SHA de 40 caracteres c
 
 ## Antigüedad de dependencias (`actions/dependency-age`)
 
-Falla si un PR o un push agrega o cambia una dependencia de terceros publicada hace menos de 14 días (regla 16). Los paquetes `@pipepath/*` que el lockfile resuelve desde GitHub Packages están exentos.
+Falla si un PR o un push agrega o cambia una dependencia de terceros publicada hace menos de 14 días (regla 16). Los paquetes `@pipepath/*` que el lockfile resuelve desde GitHub Packages y los módulos Go `github.com/pipepath/*` están exentos. Lee `pnpm-lock.yaml`, `package-lock.json` y `go.sum`.
 
 El job que la llama tiene un solo paso:
 
@@ -24,10 +24,12 @@ La acción hace el checkout, calcula la base (la base del PR, o `github.event.be
 
 | Entrada | Para qué sirve |
 |---|---|
-| `lockfile` | `pnpm-lock.yaml` o `package-lock.json`. Vacío por defecto: usa el único que haya en la raíz y falla si no hay ninguno o hay los dos |
+| `lockfile` | `pnpm-lock.yaml`, `package-lock.json` o la ruta de un `go.sum` (por ejemplo `servicios/api/go.sum`). Vacío por defecto: usa el único `pnpm-lock.yaml` o `package-lock.json` que haya en la raíz y falla si no hay ninguno o hay los dos; un `go.sum` de la raíz se elige solo si no hay ninguno de los dos, así que para revisarlo junto a un lockfile de JavaScript hay que indicarlo aquí |
 | `allow-missing-base-lockfile` | `'true'` deja pasar una base sin el lockfile (lockfile nuevo o cambio de gestor de paquetes) y revisa todas las entradas. Por defecto `'false'` |
 
 La línea de éxito es `dependency-age: N lockfile entries added since <base>, all at least 14 days old.` y cada falla se imprime como `dependency-age: <nombre>@<versión> published <fecha>, less than 14 days ago; pin or override to <nombre>@<versión>`.
+
+En `go.sum`, cada `módulo@versión` agregado (con línea de código, de `/go.mod` o ambas) se consulta una vez en `https://proxy.golang.org/<módulo>/@v/<versión>.info`, con el escape de rutas de Go (las mayúsculas pasan a `!` y minúscula), siempre en ese proxy y sin mirar `GOPROXY`. Las pseudo-versiones y las versiones `+incompatible` van por el mismo camino. Una respuesta distinta de 200 (incluidos 404 y 410), un JSON inválido, un `Time` ausente o ilegible, un tiempo de espera o un error de red hacen fallar la acción con el `módulo@versión` en el mensaje.
 
 En repositorios npm, el `.npmrc` de la cabeza solo puede traer ajustes que no cambian de dónde se descargan los paquetes: las claves simples permitidas (`save-exact`, `engine-strict`, etc.), `registry` con el registro público, `min-release-age` y `min-release-age-exclude[]` (la protección de antigüedad de npm), `strict-allow-scripts=true|false`, `@pipepath:registry` apuntando exactamente a GitHub Packages y `//npm.pkg.github.com/:_authToken=${NOMBRE_DE_VARIABLE}`. Un token literal, otro registro, otro ámbito o cualquier otra línea hacen fallar la acción.
 
@@ -59,6 +61,6 @@ Necesita Node 24 en el `PATH`, el que deja el `setup-node` del repositorio.
 
 ## Cómo se prueban y cómo se actualizan
 
-Las pruebas usan el ejecutor integrado de Node (`node --test`), sin herramientas de desarrollo, y el job `actions` de `.github/workflows/ci.yml` las corre. Tienen lockfiles de ejemplo de pnpm y de npm en `actions/dependency-age/test/fixtures/`.
+Las pruebas usan el ejecutor integrado de Node (`node --test`), sin herramientas de desarrollo, y el job `actions` de `.github/workflows/ci.yml` las corre. Tienen lockfiles de ejemplo de pnpm, de npm y de Go (`go.sum`) en `actions/dependency-age/test/fixtures/`.
 
 Un cambio a una acción solo llega a un repositorio cuando su `ci.yml` apunta al SHA nuevo. Las dependencias de las acciones cumplen la misma regla de 14 días que exigen a los demás.

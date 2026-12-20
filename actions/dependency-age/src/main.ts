@@ -11,31 +11,53 @@ import {
   registryLookup,
   type Lookup,
 } from './core.ts';
+import { goLockfile } from './go.ts';
 import type { LockfileReader } from './lockfile.ts';
 import { npmLockfile } from './npm.ts';
 import { pnpmLockfile } from './pnpm.ts';
 
 /** Every lockfile the gate reads. Add the reader of another lockfile here. */
-export const READERS: readonly LockfileReader[] = [pnpmLockfile, npmLockfile];
+export const READERS: readonly LockfileReader[] = [pnpmLockfile, npmLockfile, goLockfile];
 
 const MAX_LOCKFILE = 64 * 1024 * 1024;
 
-/** The reader of the head's lockfile: the one asked for, or the only one at the repository root. */
+/** A `--lockfile` path for `go.sum`: relative, inside the checkout, whose last segment is `go.sum`. */
+function goSumPath(wanted: string): boolean {
+  const parts = wanted.split('/');
+  return (
+    parts.at(-1) === goLockfile.file &&
+    !wanted.includes('\\') &&
+    parts.every((part) => part !== '' && part !== '.' && part !== '..')
+  );
+}
+
+const exists = (path: string) => {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The reader of the head's lockfile: the one asked for, or the only one at the repository root.
+ * `go.sum` may be asked for by path (`services/api/go.sum`). Auto-detection looks for the
+ * JavaScript lockfiles first, exactly as before `go.sum` was supported, and falls back to a root
+ * `go.sum` only when the repository has none of them: a repository with both a JavaScript lockfile
+ * and a `go.sum` has always passed with the JavaScript one, and must not start failing with
+ * "more than one lockfile" (name `go.sum` with `--lockfile` to check it).
+ */
 export function pickReader(headDir: string, wanted: string | undefined): LockfileReader {
   const names = READERS.map((r) => r.file).join(' or ');
   if (wanted !== undefined && wanted !== '') {
     const reader = READERS.find((r) => r.file === wanted);
-    if (reader === undefined) throw new Error(`unsupported lockfile "${wanted}" (expected ${names})`);
-    return reader;
+    if (reader !== undefined) return reader;
+    if (goSumPath(wanted)) return { ...goLockfile, file: wanted };
+    throw new Error(`unsupported lockfile "${wanted}" (expected ${names}, or a relative path ending in go.sum)`);
   }
-  const present = READERS.filter((reader) => {
-    try {
-      lstatSync(resolve(headDir, reader.file));
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  const present = READERS.filter((r) => r !== goLockfile && exists(resolve(headDir, r.file)));
+  if (present.length === 0 && exists(resolve(headDir, goLockfile.file))) return goLockfile;
   if (present.length === 0) throw new Error(`the head has no lockfile (looked for ${names})`);
   if (present.length > 1) {
     throw new Error(
@@ -50,7 +72,7 @@ export function pickReader(headDir: string, wanted: string | undefined): Lockfil
  * every lockfile entry added since the base commit is old enough. The base lockfile comes from git
  * in `root` (default: the current directory); the head's lockfile, `.npmrc`, `pnpm-workspace.yaml`,
  * root `package.json` and workspace packages are read from `--head-dir` (default `root`). The
- * lockfile is `pnpm-lock.yaml` or `package-lock.json`, whichever the head has.
+ * lockfile is `pnpm-lock.yaml`, `package-lock.json` or a `go.sum`, whichever the head has.
  *
  * A base without the lockfile fails closed, except with `--allow-missing-base-lockfile` (a new
  * lockfile, or a switch of package manager): then every head entry counts as added. The flag never
@@ -59,7 +81,7 @@ export function pickReader(headDir: string, wanted: string | undefined): Lockfil
 export async function main(
   argv: string[],
   root: string = process.cwd(),
-  lookup: Lookup = registryLookup(),
+  lookup?: Lookup,
   now: Date = new Date(),
 ): Promise<number> {
   const value = (flag: string) => {
@@ -124,7 +146,7 @@ export async function main(
     const manager = lock.lockProblems(headLock);
     for (const problem of manager) console.error(`dependency-age: ${problem}`);
     if (manager.length > 0) return 1;
-    const problems = await checkAges(added, lookup, now);
+    const problems = await checkAges(added, lookup ?? reader.lookup?.() ?? registryLookup(), now);
     for (const p of problems) {
       const label = `${p.entry.name}@${p.entry.version}`;
       console.error(
