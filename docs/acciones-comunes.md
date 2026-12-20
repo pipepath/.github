@@ -29,6 +29,8 @@ La acción hace el checkout, calcula la base (la base del PR, o `github.event.be
 
 La línea de éxito es `dependency-age: N lockfile entries added since <base>, all at least 14 days old.` y cada falla se imprime como `dependency-age: <nombre>@<versión> published <fecha>, less than 14 days ago; pin or override to <nombre>@<versión>`.
 
+En repositorios npm, el `.npmrc` de la cabeza solo puede traer ajustes que no cambian de dónde se descargan los paquetes: las claves simples permitidas (`save-exact`, `engine-strict`, etc.), `registry` con el registro público, `min-release-age` y `min-release-age-exclude[]` (la protección de antigüedad de npm), `strict-allow-scripts=true|false`, `@pipepath:registry` apuntando exactamente a GitHub Packages y `//npm.pkg.github.com/:_authToken=${NOMBRE_DE_VARIABLE}`. Un token literal, otro registro, otro ámbito o cualquier otra línea hacen fallar la acción.
+
 Para leer otro tipo de lockfile se agrega un lector en `actions/dependency-age/src/` y se lista en `READERS` de `main.ts`. El resto no cambia.
 
 ## Cobertura que no baja (`actions/coverage-ratchet`)
