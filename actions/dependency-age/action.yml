@@ -1,11 +1,13 @@
 name: Dependency age gate
 description: >-
   Fails when a pull request or push adds or changes a third-party dependency in pnpm-lock.yaml,
-  package-lock.json or go.sum that was published less than 14 days ago. @pipepath/* packages resolved
+  package-lock.json or go.sum that was published less than 14 days ago. For go.sum the age is when
+  the version entered the Go checksum database (not the author-controlled commit time of the tag),
+  and every go.sum hash must equal the checksum database's. @pipepath/* packages resolved
   from GitHub Packages and github.com/pipepath/* Go modules are exempt. The action checks out the repository itself, resolves the base commit
   (pull request base, or the previous tip on push; it fails closed when it cannot), installs its own
   pinned dependencies with --ignore-scripts and reads only the lockfile, .npmrc, package.json and
-  pnpm-workspace.yaml of the repository, plus the public npm registry (and proxy.golang.org for go.sum).
+  pnpm-workspace.yaml of the repository, plus the public npm registry (and the Go module index and checksum database, index.golang.org and sum.golang.org, for go.sum).
 inputs:
   lockfile:
     description: >-

@@ -81,7 +81,7 @@ export function pickReader(headDir: string, wanted: string | undefined): Lockfil
 export async function main(
   argv: string[],
   root: string = process.cwd(),
-  lookup?: Lookup,
+  lookup: Lookup = registryLookup(),
   now: Date = new Date(),
 ): Promise<number> {
   const value = (flag: string) => {
@@ -142,11 +142,15 @@ export async function main(
     }
     const before = checkedText(beforeBytes, `${reader.file} at ${base}`);
     const lock = reader.open(headDir);
-    const added = addedEntries(bootstrap ? [] : lock.entries(before), lock.entries(headLock));
+    const baseEntries = bootstrap ? [] : lock.entries(before);
+    const added = (reader.added ?? addedEntries)(baseEntries, lock.entries(headLock));
     const manager = lock.lockProblems(headLock);
     for (const problem of manager) console.error(`dependency-age: ${problem}`);
     if (manager.length > 0) return 1;
-    const problems = await checkAges(added, lookup ?? reader.lookup?.() ?? registryLookup(), now);
+    const problems =
+      reader.check !== undefined
+        ? await reader.check(added, now)
+        : await checkAges(added, lookup, now);
     for (const p of problems) {
       const label = `${p.entry.name}@${p.entry.version}`;
       console.error(

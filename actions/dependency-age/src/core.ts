@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 /** Supply-chain rule (org rule 16): every version a change adds is at least this old. */
 export const MIN_AGE_DAYS = 14;
-const DAY = 86_400_000;
+export const DAY = 86_400_000;
 /** How long one registry or proxy request may take. */
 export const REQUEST_TIMEOUT_MS = 15_000;
 export const NPM_REGISTRY = 'https://registry.npmjs.org';
@@ -31,11 +31,8 @@ export interface LockEntry {
    * `resolved` and `integrity`): the age is checked, the bytes are not pinned by the lockfile.
    */
   unpinned?: true;
-  /**
-   * Set when the registry is asked about this exact version (Go: one proxy request per
-   * module@version) instead of once per name (npm: one packument with every version).
-   */
-  perVersion?: true;
+  /** `go.sum` hashes of a module version: the source line and the `/go.mod` line, each when present. */
+  goSum?: { source?: string; mod?: string };
 }
 
 /** What the registry says about one package: version -> publish date, and version -> `dist.integrity`. */
@@ -47,7 +44,7 @@ export interface PackageInfo {
  * Registry facts of one package. The integrity map ties the checked publish date to the
  * installed bytes: a version only passes when the lockfile integrity is the published one.
  */
-export type Lookup = (name: string, version?: string) => Promise<PackageInfo>;
+export type Lookup = (name: string) => Promise<PackageInfo>;
 
 export const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const STABLE = /^\d+\.\d+\.\d+$/;
@@ -104,7 +101,7 @@ export interface AgeProblem {
 }
 
 /** At most `n` calls of the returned function run at once; the rest wait their turn. */
-function limit(n: number) {
+export function limit(n: number) {
   let active = 0;
   const queue: (() => void)[] = [];
   return async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -121,7 +118,7 @@ function limit(n: number) {
 }
 
 /** Registry lookups that run at once: a first lockfile can add hundreds of packages. */
-const LOOKUPS_AT_ONCE = 8;
+export const LOOKUPS_AT_ONCE = 8;
 
 export async function checkAges(
   entries: LockEntry[],
@@ -131,14 +128,13 @@ export async function checkAges(
 ): Promise<AgeProblem[]> {
   const cutoff = now.getTime() - minDays * DAY;
   const cache = new Map<string, Promise<PackageInfo>>();
-  const keyOf = (e: LockEntry) => (e.perVersion === true ? `${e.name}\0${e.version}` : e.name);
   const gate = limit(LOOKUPS_AT_ONCE);
   // Start every lookup now; a failure surfaces, in lockfile order, where the entry is judged.
   for (const entry of entries) {
-    if (entry.firstParty || entry.registry === false || cache.has(keyOf(entry))) continue;
-    const pending = gate(() => lookup(entry.name, entry.perVersion === true ? entry.version : undefined));
+    if (entry.firstParty || entry.registry === false || cache.has(entry.name)) continue;
+    const pending = gate(() => lookup(entry.name));
     pending.catch(() => undefined);
-    cache.set(keyOf(entry), pending);
+    cache.set(entry.name, pending);
   }
   const problems: AgeProblem[] = [];
   for (const entry of entries) {
@@ -152,7 +148,7 @@ export async function checkAges(
       });
       continue;
     }
-    const info = await (cache.get(keyOf(entry)) as Promise<PackageInfo>);
+    const info = await (cache.get(entry.name) as Promise<PackageInfo>);
     const published = info.time[entry.version] ?? null;
     const date = published === null ? Number.NaN : Date.parse(published);
     if (published !== null && Number.isNaN(date)) {
