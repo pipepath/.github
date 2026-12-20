@@ -8,6 +8,16 @@ on:
 permissions:
   contents: read
 jobs:
+  # Org rule 16: every third-party dependency added or changed is at least 14 days old. Shared action of
+  # pipepath/.github, pinned to the same commit as standards.yml by /sync-repos. Remove this job only while
+  # the repository has no lockfile the action reads (pnpm-lock.yaml, package-lock.json).
+  dependency-age:
+    runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' && vars.PIPEPATH_RUNNER) || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: pipepath/.github/actions/dependency-age@0000000000000000000000000000000000000000 # set by /sync-repos
   test:
     runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' && vars.PIPEPATH_RUNNER) || '"ubuntu-24.04"') }}
     steps:
@@ -28,7 +38,7 @@ jobs:
         run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --redact --verbose
   required:
     runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' && vars.PIPEPATH_RUNNER) || '"ubuntu-24.04"') }}
-    needs: [test, gitleaks]
+    needs: [dependency-age, test, gitleaks]
     if: always()
     steps:
       - name: Fail unless every needed job succeeded
