@@ -4,7 +4,9 @@ description: >-
   group (the repository, each critical prefix such as src/, and each packages/<id>/), and fails when
   any metric (statements, branches, functions, lines) drops. The caller runs its own tests, and the
   base commit's tests, and passes the paths; this action only compares and writes the job summary.
-  It needs Node 24 on the PATH (the caller's setup-node) and reads nothing but the two summaries.
+  Files that exist on the base commit but not in the current checkout (the change deletes them) are
+  left out of the base side, so deleting well covered files is not a drop. It needs Node 24 on the
+  PATH (the caller's setup-node) and reads nothing but the two summaries and those checkouts' paths.
 inputs:
   current-summary:
     description: Path of the current coverage/coverage-summary.json.
