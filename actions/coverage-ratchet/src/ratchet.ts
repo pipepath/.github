@@ -30,7 +30,7 @@ function toPosix(path: string): string {
  * Rule 10: critical code is measured apart and never averaged into the repo total. The `repo`
  * group is everything but the critical prefixes and `packages/` (each package is its own group,
  * see `packageGroups`). A prefix is a path relative to the checkout root: a folder (`src/lib/`)
- * or a single file (`src/lib/validate.ts`).
+ * or a single file (`src/lib/check.ts`).
  */
 export function groupsFor(criticalPrefixes: readonly string[]): Group[] {
   return [
