@@ -36,12 +36,12 @@ const all = (n: number) => ({ statements: n, branches: n, functions: n, lines: n
 
 describe('aggregate', () => {
   it('keeps critical files out of the repo group', () => {
-    const s = summary('/r', { 'scripts/ci/a.ts': [8, 10], 'src/domain/load.ts': [1, 10] });
+    const s = summary('/r', { 'scripts/ci/a.ts': [8, 10], 'src/core/load.ts': [1, 10] });
     expect(aggregate(s, '/r', repo)).toEqual(all(80));
   });
 
   it('measures a critical group on its own', () => {
-    const s = summary('/r', { 'scripts/ci/a.ts': [8, 10], 'src/domain/load.ts': [1, 10] });
+    const s = summary('/r', { 'scripts/ci/a.ts': [8, 10], 'src/core/load.ts': [1, 10] });
     expect(aggregate(s, '/r', critical)).toEqual(all(10));
   });
 
@@ -114,7 +114,7 @@ describe('ratchet', () => {
     const current = write('g1.json', summary('/pr', { 'scripts/ci/a.ts': [8, 10] }));
     const files: Record<string, [number, number]> = {
       'scripts/ci/a.ts': [8, 10],
-      'src/domain/x.ts': [9, 10],
+      'src/core/x.ts': [9, 10],
     };
     const base = write('g2.json', summary('/main', files));
     const result = ratchet({
@@ -147,7 +147,7 @@ describe('ratchet', () => {
   it('passes when a critical group is new in the PR', () => {
     const current = write(
       'd.json',
-      summary('/pr', { 'scripts/ci/a.ts': [8, 10], 'src/domain/x.ts': [5, 10] }),
+      summary('/pr', { 'scripts/ci/a.ts': [8, 10], 'src/core/x.ts': [5, 10] }),
     );
     const base = write('e.json', summary('/main', { 'scripts/ci/a.ts': [8, 10] }));
     const input = {
@@ -295,14 +295,14 @@ describe('critical prefixes (the one thing the per-repository copies differed in
   });
 
   it('reads comma and newline separated lists, folders and single files, without duplicates', () => {
-    expect(parseCriticalPrefixes('src/lib/, src/config/\nsrc/billing/\n\nsrc/lib/')).toEqual([
+    expect(parseCriticalPrefixes('src/lib/, src/config/\nsrc/money/\n\nsrc/lib/')).toEqual([
       'src/lib/',
       'src/config/',
-      'src/billing/',
+      'src/money/',
     ]);
-    expect(parseCriticalPrefixes('src/schema/,src/lib/validate.ts')).toEqual([
-      'src/schema/',
-      'src/lib/validate.ts',
+    expect(parseCriticalPrefixes('src/model/,src/lib/check.ts')).toEqual([
+      'src/model/',
+      'src/lib/check.ts',
     ]);
   });
 
@@ -316,18 +316,18 @@ describe('critical prefixes (the one thing the per-repository copies differed in
     expect(() => parseCriticalPrefixes(bad)).toThrow('invalid critical prefix');
   });
 
-  it('measures several critical groups apart, each out of the repo group (auth-web, billing-web)', () => {
-    const groups = groupsFor(['src/lib/', 'src/config/', 'src/billing/']);
+  it('measures several critical groups apart, each out of the repo group', () => {
+    const groups = groupsFor(['src/lib/', 'src/config/', 'src/money/']);
     expect(groups.map((g) => g.name)).toEqual([
       'repo',
       'critical src/lib/',
       'critical src/config/',
-      'critical src/billing/',
+      'critical src/money/',
     ]);
     const s = summary('/r', {
       'scripts/ci/a.ts': [8, 10],
       'src/lib/load.ts': [1, 10],
-      'src/billing/money.ts': [3, 10],
+      'src/money/sum.ts': [3, 10],
     });
     expect(aggregate(s, '/r', groups[0] as never)).toEqual(all(80));
     expect(aggregate(s, '/r', groups[1] as never)).toEqual(all(10));
@@ -335,25 +335,25 @@ describe('critical prefixes (the one thing the per-repository copies differed in
     expect(aggregate(s, '/r', groups[3] as never)).toEqual(all(30));
   });
 
-  it('treats a single file as a critical group, apart from the rest of its folder (backdoor)', () => {
-    const [repoGroup, schemaGroup, validateGroup] = groupsFor(['src/schema/', 'src/lib/validate.ts']);
+  it('treats a single file as a critical group, apart from the rest of its folder', () => {
+    const [repoGroup, schemaGroup, validateGroup] = groupsFor(['src/model/', 'src/lib/check.ts']);
     const s = summary('/r', {
       'src/lib/collect.ts': [8, 10],
-      'src/lib/validate.ts': [3, 10],
-      'src/schema/entry.ts': [9, 10],
+      'src/lib/check.ts': [3, 10],
+      'src/model/item.ts': [9, 10],
     });
     expect(aggregate(s, '/r', repoGroup as never)).toEqual(all(80));
     expect(aggregate(s, '/r', validateGroup as never)).toEqual(all(30));
     expect(aggregate(s, '/r', schemaGroup as never)).toEqual(all(90));
   });
 
-  it('a regression in one critical group fails even when the repo group improved (brand, spawn-control)', () => {
-    const prefixes = ['scripts/tokens/', 'scripts/contrast/'];
-    const current = write('c.json', summary('/pr', { 'a.ts': [10, 10], 'scripts/tokens/x.ts': [5, 10] }));
-    const base = write('b.json', summary('/main', { 'a.ts': [5, 10], 'scripts/tokens/x.ts': [6, 10] }));
+  it('a regression in one critical group fails even when the repo group improved', () => {
+    const prefixes = ['scripts/gen/', 'scripts/check/'];
+    const current = write('c.json', summary('/pr', { 'a.ts': [10, 10], 'scripts/gen/x.ts': [5, 10] }));
+    const base = write('b.json', summary('/main', { 'a.ts': [5, 10], 'scripts/gen/x.ts': [6, 10] }));
     const result = ratchet(input(current, base, prefixes));
     expect(result.code).toBe(1);
-    expect(result.report).toContain('critical scripts/tokens/ statements: 50.00% < main 60.00%');
+    expect(result.report).toContain('critical scripts/gen/ statements: 50.00% < main 60.00%');
     expect(result.report).not.toContain('repo statements:');
   });
 
