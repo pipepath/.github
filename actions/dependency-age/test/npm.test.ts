@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from '../../test-support/expect.ts';
 import { checkAges, type Lookup } from '../src/core.ts';
 import { main, pickReader } from '../src/main.ts';
-import { canonicalTarball, lockEntries, npmrcProblems } from '../src/npm.ts';
+import { canonicalTarball, lockEntries, npmLockfile, npmrcProblems } from '../src/npm.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = (...parts: string[]) => join(here, 'fixtures', ...parts);
@@ -188,6 +188,72 @@ describe('.npmrc of an npm head', () => {
     'script-shell=/bin/sh',
   ])('rejects %s', (line) => {
     expect(npmrcProblems(`${line}\n`)).toHaveLength(1);
+  });
+
+  it.each([
+    '@pipepath:registry=https://npm.pkg.github.com',
+    '@pipepath:registry=https://npm.pkg.github.com/',
+    '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}',
+    '//npm.pkg.github.com/:_authToken=${_TOKEN_2}',
+    'min-release-age=14',
+    'min-release-age = 7',
+    'min-release-age-exclude[]=@pipepath/*',
+    'min-release-age-exclude[]=left-pad',
+    'min-release-age-exclude[]=@scope/name',
+    'strict-allow-scripts=true',
+    'strict-allow-scripts=false',
+  ])('allows %s', (line) => {
+    expect(npmrcProblems(`${line}\n`)).toEqual([]);
+  });
+
+  it.each([
+    '@other:registry=https://npm.pkg.github.com',
+    '@pipepath:registry=https://npm.pkg.github.com.evil.test',
+    '@pipepath:registry=http://npm.pkg.github.com',
+    '@pipepath:registry=${REGISTRY}',
+    '//npm.pkg.github.com/:_authToken=ghp_literal',
+    '//npm.pkg.github.com/:_authToken=${lower}',
+    '//npm.pkg.github.com/:_authToken=${A}${B}',
+    '//npm.pkg.github.com/:_authToken=x${A}',
+    '//npm.pkg.github.com/:registry=https://evil.test/',
+    '//evil.test/:_authToken=${NODE_AUTH_TOKEN}',
+    '//npm.pkg.github.com/:_authToken="${NODE_AUTH_TOKEN}"',
+    'min-release-age=abc',
+    'min-release-age=',
+    'min-release-age=${AGE}',
+    'min-release-age-exclude[]=',
+    'min-release-age-exclude[]=@pipepath/*/x',
+    'min-release-age-exclude[]=${PKG}',
+    'min-release-age-exclude[]="@pipepath/*"',
+    'min-release-age-exclude=@pipepath/*',
+    'strict-allow-scripts=maybe',
+    'strict-allow-scripts[]=true',
+  ])('still rejects %s', (line) => {
+    expect(npmrcProblems(`${line}\n`)).toHaveLength(1);
+  });
+});
+
+describe('npmLockfile.configProblems', () => {
+  it('accepts the .npmrc of an npm repo that publishes to GitHub Packages', () => {
+    const head = mkdtempSync(join(tmpdir(), 'dep-age-npmrc-'));
+    writeFileSync(
+      join(head, '.npmrc'),
+      [
+        'save-exact=true',
+        'engine-strict=true',
+        'min-release-age=14',
+        '# First-party packages (published to GitHub Packages) skip the age gate; everything else keeps it.',
+        'min-release-age-exclude[]=@pipepath/*',
+        '@pipepath:registry=https://npm.pkg.github.com',
+        '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}',
+        'strict-allow-scripts=true',
+        '',
+      ].join('\n'),
+    );
+    expect(npmLockfile.configProblems(head)).toEqual([]);
+    writeFileSync(join(head, '.npmrc'), 'min-release-age=14\npackage-lock=false\n');
+    expect(npmLockfile.configProblems(head)).toHaveLength(1);
+    rmSync(head, { recursive: true, force: true });
   });
 });
 

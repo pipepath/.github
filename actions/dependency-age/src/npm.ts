@@ -1,4 +1,4 @@
-import { isRecord, isGitHubPackagesTarball, NPM_REGISTRY, readHeadFile, SEMVER, type LockEntry } from './core.ts';
+import { GITHUB_PACKAGES, isRecord, isGitHubPackagesTarball, NPM_REGISTRY, readHeadFile, SEMVER, type LockEntry } from './core.ts';
 import type { LockfileReader } from './lockfile.ts';
 
 const NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9._~-][a-z0-9._~-]*$/;
@@ -98,9 +98,10 @@ export function lockEntries(text: string): LockEntry[] {
 }
 
 /**
- * Settings the gate lets a head `.npmrc` carry: none of them changes where npm fetches packages
- * from, loads another config file, runs a command, or stops npm from installing the lockfile's
- * exact versions (so `package-lock` is not here: `package-lock=false` makes npm resolve ranges).
+ * Plain `key=value` settings the gate lets a head `.npmrc` carry: none of them changes where npm
+ * fetches packages from, loads another config file, runs a command, or stops npm from installing
+ * the lockfile's exact versions (so `package-lock` is not here: `package-lock=false` makes npm
+ * resolve ranges). The few other shapes are matched exactly in `npmrcProblems`.
  */
 export const NPMRC_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'audit',
@@ -116,20 +117,38 @@ export const NPMRC_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'update-notifier',
 ]);
 
+/** `min-release-age-exclude[]` value: a package name, `@scope/name` or a `@scope/*` pattern. */
+const AGE_EXCLUDE_VALUE = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?(?:[a-z0-9][a-z0-9._~-]*|\*)$/;
+/** Auth token of GitHub Packages, always read from the environment, never a literal. */
+const GITHUB_PACKAGES_TOKEN = /^\/\/npm\.pkg\.github\.com\/:_authToken\s*=\s*\$\{[A-Z_][A-Z0-9_]*\}$/;
+
 /**
  * Problems of the head's `.npmrc`. Rather than emulate npm's parser (ini quoting, JSON inside
  * quotes, backslash escapes, `${VAR}` expansion in keys and values), the gate accepts only plain
- * `key=value` lines: a lowercase key from `NPMRC_ALLOWED_KEYS`, or `registry` set to the public
- * registry, and a value of URL-safe characters with no quotes, escapes, `$` or inline comment.
+ * `key=value` lines: a lowercase key from `NPMRC_ALLOWED_KEYS` (`strict-allow-scripts` only as
+ * `true` or `false`), or `registry` set to the public registry, and a value of URL-safe
+ * characters with no quotes, escapes, `$` or inline comment. It also accepts, in these exact
+ * shapes only: `@pipepath:registry` set to GitHub Packages (the one place the `@pipepath/*`
+ * exemption trusts), `//npm.pkg.github.com/:_authToken=${ENV_NAME}` (a token never changes where
+ * packages come from; a literal token fails so none gets committed), `min-release-age=<digits>`
+ * and `min-release-age-exclude[]=<name or scope pattern>` (npm's own release-age protection).
  * Everything else fails closed, including `[section]` lines, `userconfig` and `globalconfig`
- * (which would load another file from the checkout) and any per-scope or per-host setting.
+ * (which would load another file from the checkout) and any other per-scope or per-host setting.
  */
 export function npmrcProblems(text: string): string[] {
   const problems: string[] = [];
   for (const raw of text.split(/[\r\n]+/)) {
     const line = raw.trim();
     if (line === '' || line.startsWith('#') || line.startsWith(';')) continue;
-    const match = /^([a-z][a-z0-9-]*)\s*=\s*([A-Za-z0-9._:/@^~+-]*)$/.exec(line);
+    if (GITHUB_PACKAGES_TOKEN.test(line)) continue;
+    const excluded = /^min-release-age-exclude\[\]\s*=\s*(\S*)$/.exec(line);
+    if (excluded !== null) {
+      if (!AGE_EXCLUDE_VALUE.test(excluded[1] ?? '')) {
+        problems.push(`.npmrc line ${line} is not a package name or scope pattern`);
+      }
+      continue;
+    }
+    const match = /^(@?[a-z][a-z0-9:-]*)\s*=\s*([A-Za-z0-9._:/@^~+-]*)$/.exec(line);
     if (match === null) {
       problems.push(`.npmrc line ${line} is not a plain key=value setting the gate accepts`);
       continue;
@@ -138,6 +157,16 @@ export function npmrcProblems(text: string): string[] {
     if (key === 'registry') {
       if (value.replace(/\/+$/, '') !== NPM_REGISTRY) {
         problems.push(`.npmrc sets registry=${value}: only registry=${NPM_REGISTRY} is allowed`);
+      }
+    } else if (key === '@pipepath:registry') {
+      if (value.replace(/\/+$/, '') !== GITHUB_PACKAGES) {
+        problems.push(`.npmrc sets ${key}=${value}: only ${GITHUB_PACKAGES} is allowed`);
+      }
+    } else if (key === 'min-release-age') {
+      if (!/^[0-9]+$/.test(value)) problems.push(`.npmrc sets ${key}=${value}: expected a number of days`);
+    } else if (key === 'strict-allow-scripts') {
+      if (value !== 'true' && value !== 'false') {
+        problems.push(`.npmrc sets ${key}=${value}: expected true or false`);
       }
     } else if (!NPMRC_ALLOWED_KEYS.has(key)) {
       problems.push(`.npmrc sets ${key}: not on the gate's list of allowed settings`);
