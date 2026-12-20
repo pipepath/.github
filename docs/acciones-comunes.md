@@ -1,0 +1,60 @@
+# Acciones comunes
+
+Dos acciones compuestas de `actions/` que reemplazan los scripts `scripts/ci/dependency-age.ts` y `scripts/ci/coverage-ratchet.ts`, que antes se copiaban a mano en cada repositorio y se desviaban entre sí. Son para quien mantiene el CI de un repositorio de la organización.
+
+Cada repositorio las llama desde su `ci.yml`, fijadas por SHA de 40 caracteres con un comentario de versión. Este repositorio es público: las acciones solo leen archivos del repositorio que las llama y consultan el registro público de npm.
+
+## Antigüedad de dependencias (`actions/dependency-age`)
+
+Falla si un PR o un push agrega o cambia una dependencia de terceros publicada hace menos de 14 días (regla 16). Los paquetes `@pipepath/*` que el lockfile resuelve desde GitHub Packages están exentos.
+
+El job que la llama tiene un solo paso:
+
+```yaml
+dependency-age:
+  runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' && vars.PIPEPATH_RUNNER) || '"ubuntu-24.04"') }}
+  timeout-minutes: 15
+  permissions:
+    contents: read
+  steps:
+    - uses: pipepath/.github/actions/dependency-age@<SHA de 40 caracteres> # <versión>
+```
+
+La acción hace el checkout, calcula la base (la base del PR, o `github.event.before` en un push) y falla si no puede determinarla. Instala su propia dependencia con `npm ci --ignore-scripts`, desde un lockfile que vive en la acción y no en el repositorio que la llama.
+
+| Entrada | Para qué sirve |
+|---|---|
+| `lockfile` | `pnpm-lock.yaml` o `package-lock.json`. Vacío por defecto: usa el único que haya en la raíz y falla si no hay ninguno o hay los dos |
+| `allow-missing-base-lockfile` | `'true'` deja pasar una base sin el lockfile (lockfile nuevo o cambio de gestor de paquetes) y revisa todas las entradas. Por defecto `'false'` |
+
+La línea de éxito es `dependency-age: N lockfile entries added since <base>, all at least 14 days old.` y cada falla se imprime como `dependency-age: <nombre>@<versión> published <fecha>, less than 14 days ago; pin or override to <nombre>@<versión>`.
+
+Para leer otro tipo de lockfile se agrega un lector en `actions/dependency-age/src/` y se lista en `READERS` de `main.ts`. El resto no cambia.
+
+## Cobertura que no baja (`actions/coverage-ratchet`)
+
+Compara el `coverage/coverage-summary.json` de Vitest del PR con el de la rama base, por grupo: el repositorio, cada prefijo crítico (por ejemplo `src/`) y cada `packages/<id>/`. Falla si cualquier métrica baja. Cada repositorio corre sus pruebas y las de la base; la acción solo compara y escribe el resumen del job.
+
+```yaml
+- uses: pipepath/.github/actions/coverage-ratchet@<SHA de 40 caracteres> # <versión>
+  with:
+    base-summary: ${{ runner.temp }}/base/coverage/coverage-summary.json
+    base-root: ${{ runner.temp }}/base
+    critical-prefixes: src/lib/, src/config/
+```
+
+| Entrada | Para qué sirve |
+|---|---|
+| `current-summary` | Resumen actual. Por defecto `coverage/coverage-summary.json` |
+| `current-root` | Carpeta donde corrió Vitest. Por defecto el workspace |
+| `base-summary`, `base-root` | Resumen de la base y la carpeta donde se generó (obligatorios) |
+| `allow-missing-base` | `'true'` deja pasar si la base aún no tiene resumen (arranque). Por defecto `'false'` |
+| `critical-prefixes` | Carpetas o archivos, separados por coma o salto de línea, que se miden aparte del total. Por defecto `src/`. `none` deja todo el repositorio en un solo grupo |
+
+Necesita Node 24 en el `PATH`, el que deja el `setup-node` del repositorio.
+
+## Cómo se prueban y cómo se actualizan
+
+Las pruebas usan el ejecutor integrado de Node (`node --test`), sin herramientas de desarrollo, y el job `actions` de `.github/workflows/ci.yml` las corre. Tienen lockfiles de ejemplo de pnpm y de npm en `actions/dependency-age/test/fixtures/`.
+
+Un cambio a una acción solo llega a un repositorio cuando su `ci.yml` apunta al SHA nuevo. Las dependencias de las acciones cumplen la misma regla de 14 días que exigen a los demás.

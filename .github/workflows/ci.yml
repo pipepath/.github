@@ -41,9 +41,26 @@ jobs:
         run: bash gitleaks/load_check.sh
       - name: the spawn-control allowlist keeps its header anchor
         run: bash gitleaks/tests/scan_anchor.sh
+  # Tests of the shared composite actions in actions/ (node:test, no dev toolchain). The dependency-age
+  # tests install the action's own pinned dependency, as the action does, with --ignore-scripts.
+  actions:
+    runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' && vars.PIPEPATH_RUNNER) || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.21.0
+          package-manager-cache: false
+      - name: install the dependency-age action's dependencies
+        run: npm ci --prefix actions/dependency-age --ignore-scripts --no-audit --no-fund
+      - name: test the shared actions
+        run: node --test 'actions/*/test/*.test.ts' 'actions/test-support/*.test.ts'
   required:
     runs-on: ${{ fromJSON(((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' && vars.PIPEPATH_RUNNER) || '"ubuntu-24.04"') }}
-    needs: [verify, gitleaks, gitleaks-config]
+    needs: [verify, gitleaks, gitleaks-config, actions]
     if: always()
     steps:
       - name: Fail unless every needed job succeeded

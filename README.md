@@ -4,7 +4,7 @@ Repositorio central de la organización `pipepath`: aloja el check reutilizable 
 
 ## Qué es
 
-Es el repositorio `.github` de la organización. Guarda un workflow reutilizable (`.github/workflows/repo-standards.yml`), la copia del verificador que ese workflow ejecuta (`repo-standards/`) y la configuración del escaneo de secretos (`gitleaks/`). Cada repositorio de Pipepath lo llama desde su propio `.github/workflows/standards.yml`.
+Es el repositorio `.github` de la organización. Guarda un workflow reutilizable (`.github/workflows/repo-standards.yml`), la copia del verificador que ese workflow ejecuta (`repo-standards/`), la configuración del escaneo de secretos (`gitleaks/`) y las acciones comunes de CI (`actions/`). Cada repositorio de Pipepath lo llama desde su propio `.github/workflows/standards.yml`.
 
 Es un repositorio público: no contiene secretos ni datos de infraestructura privada, y los repositorios privados se mencionan solo por nombre.
 
@@ -30,6 +30,7 @@ El estándar de organización de repositorios (README índice, mapa de `docs/`, 
 - [Mapa de la documentación](docs/README.md)
 - [README del verificador](repo-standards/README.md): qué es la copia, cómo se actualiza y qué significa `VERSION`.
 - [README de la configuración de gitleaks](gitleaks/README.md): reglas base, excepciones por repositorio y cómo pedir una.
+- [Acciones comunes](docs/acciones-comunes.md): antigüedad de dependencias y cobertura que no baja, con la forma de llamarlas.
 - [Glosario](docs/glosario.md): los términos que usan estos documentos.
 
 ## Cómo empezar
