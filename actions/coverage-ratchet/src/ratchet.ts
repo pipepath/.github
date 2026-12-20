@@ -1,5 +1,5 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { relative, sep } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const METRICS = ['statements', 'branches', 'functions', 'lines'] as const;
@@ -85,11 +85,30 @@ export function packageGroups(summaries: { summary: CoverageSummary; root: strin
     .map((prefix) => ({ name: `package ${prefix}`, include: prefix, exclude: [] }));
 }
 
-/** Percentages for the files of a group (paths relative to `root`), or null if it has no files. */
+/** True when a base file (absolute path under `baseRoot`) no longer exists in the current checkout. */
+function deletedByChange(file: string, baseRoot: string, currentRoot: string): boolean {
+  // Without a current checkout on disk nothing can be judged deleted (fail closed: keep counting).
+  if (!existsSync(currentRoot)) return false;
+  return !existsSync(join(currentRoot, relative(baseRoot, file)));
+}
+
+/** How many files of the base summary the change deletes (absent from the current checkout). */
+export function countDeleted(base: CoverageSummary, baseRoot: string, currentRoot: string): number {
+  return Object.keys(base).filter(
+    (file) => file !== 'total' && deletedByChange(file, baseRoot, currentRoot),
+  ).length;
+}
+
+/**
+ * Percentages for the files of a group (paths relative to `root`), or null if it has no files.
+ * For the base side, pass `currentRoot` to leave out files the change deletes: their coverage is
+ * not a regression of the code that remains. Files that still exist stay in, measured or not.
+ */
 export function aggregate(
   summary: CoverageSummary,
   root: string,
   group: Group,
+  currentRoot?: string,
 ): Percentages | null {
   const sums: Record<MetricName, Metric> = {
     statements: { total: 0, covered: 0 },
@@ -100,6 +119,7 @@ export function aggregate(
   let files = 0;
   for (const [file, data] of Object.entries(summary)) {
     if (file === 'total') continue;
+    if (currentRoot !== undefined && deletedByChange(file, root, currentRoot)) continue;
     const rel = toPosix(relative(root, file));
     if (group.include !== null && !rel.startsWith(group.include)) continue;
     if (group.exclude.some((prefix) => rel.startsWith(prefix))) continue;
@@ -176,7 +196,7 @@ export function ratchet(input: RatchetInput): { code: number; report: string } {
   ];
   for (const group of groups) {
     const now = aggregate(current, input.currentRoot, group);
-    const before = base === null ? null : aggregate(base, input.baseRoot, group);
+    const before = base === null ? null : aggregate(base, input.baseRoot, group, input.currentRoot);
     lines.push(`| ${group.name} | ${cell(now)} | ${cell(before)} |`);
     if (now !== null && before !== null) problems.push(...regressions(now, before, group.name));
     if (now === null && before !== null) {
@@ -184,6 +204,8 @@ export function ratchet(input: RatchetInput): { code: number; report: string } {
     }
   }
   lines.push('');
+  const deleted = base === null ? 0 : countDeleted(base, input.baseRoot, input.currentRoot);
+  if (deleted > 0) lines.push(`Left out of main's side: ${deleted} files this change deletes.`, '');
   if (base === null) lines.push('No coverage summary on main yet (bootstrap): ratchet skipped.');
   else if (problems.length === 0) lines.push('Ratchet: coverage did not decrease.');
   else lines.push('Ratchet FAILED, coverage decreased:', ...problems.map((p) => `- ${p}`));

@@ -35,6 +35,8 @@ Para leer otro tipo de lockfile se agrega un lector en `actions/dependency-age/s
 
 Compara el `coverage/coverage-summary.json` de Vitest del PR con el de la rama base, por grupo: el repositorio, cada prefijo crítico (por ejemplo `src/`) y cada `packages/<id>/`. Falla si cualquier métrica baja. Cada repositorio corre sus pruebas y las de la base; la acción solo compara y escribe el resumen del job.
 
+Los archivos de la base que ya no existen en el checkout actual (el PR los elimina) se dejan fuera del lado de la base, porque su cobertura no es una regresión del código que queda; el resumen indica cuántos son (`Left out of main's side: N files this change deletes.`). Un archivo que sigue existiendo pero ya no se mide sigue contando en la base, así que dejar de medirlo sí falla.
+
 ```yaml
 - uses: pipepath/.github/actions/coverage-ratchet@<SHA de 40 caracteres> # <versión>
   with:

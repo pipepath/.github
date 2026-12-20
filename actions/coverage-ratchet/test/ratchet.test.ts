@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from '../../test-support/expect.ts';
 import {
   aggregate,
+  countDeleted,
   DEFAULT_CRITICAL_PREFIXES,
   groupsFor,
   main,
@@ -389,5 +390,122 @@ describe('critical prefixes (the one thing the per-repository copies differed in
     const current = write('c.json', summary('/pr', { 'a.ts': [66666, 100000] }));
     const base = write('b.json', summary('/main', { 'a.ts': [66666, 100000] }));
     expect(ratchet(input(current, base, [])).code).toBe(0);
+  });
+});
+
+describe('files the change deletes are left out of the base side', () => {
+  /** Real checkouts on disk: `current` holds the files that still exist after the change. */
+  function checkouts(existing: string[]) {
+    const dir = mkdtempSync(join(tmpdir(), 'ratchet-del-'));
+    const currentRoot = join(dir, 'pr');
+    const baseRoot = join(dir, 'main');
+    mkdirSync(currentRoot);
+    mkdirSync(baseRoot);
+    for (const rel of existing) {
+      mkdirSync(dirname(join(currentRoot, rel)), { recursive: true });
+      writeFileSync(join(currentRoot, rel), '');
+    }
+    const input = (current: CoverageSummary, base: CoverageSummary) => {
+      writeFileSync(join(dir, 'current.json'), JSON.stringify(current));
+      writeFileSync(join(dir, 'base.json'), JSON.stringify(base));
+      return {
+        current: join(dir, 'current.json'),
+        currentRoot,
+        base: join(dir, 'base.json'),
+        baseRoot,
+        allowMissingBase: false,
+        criticalPrefixes: ['src/'],
+      };
+    };
+    return { currentRoot, baseRoot, input };
+  }
+
+  it('aggregate skips base files missing from the current checkout when asked to', () => {
+    const c = checkouts(['scripts/keep.ts']);
+    const base = summary(c.baseRoot, { 'scripts/keep.ts': [8, 10], 'scripts/gone.ts': [10, 10] });
+    expect(aggregate(base, c.baseRoot, repo)).toEqual(all(90));
+    expect(aggregate(base, c.baseRoot, repo, c.currentRoot)).toEqual(all(80));
+  });
+
+  it('countDeleted counts each deleted base file once, across groups', () => {
+    const c = checkouts(['scripts/keep.ts']);
+    const base = summary(c.baseRoot, {
+      'scripts/keep.ts': [8, 10],
+      'scripts/gone.ts': [10, 10],
+      'src/lib/gone.ts': [10, 10],
+      'packages/icons/gone.js': [10, 10],
+    });
+    expect(countDeleted(base, c.baseRoot, c.currentRoot)).toBe(3);
+  });
+
+  it('passes when the drop comes only from deleted, well covered files, and says how many', () => {
+    const c = checkouts(['scripts/keep.ts']);
+    const current = summary(c.currentRoot, { 'scripts/keep.ts': [8, 10] });
+    const base = summary(c.baseRoot, {
+      'scripts/keep.ts': [8, 10],
+      'scripts/gone.ts': [10, 10],
+      'scripts/gone2.ts': [10, 10],
+    });
+    const result = ratchet(c.input(current, base));
+    expect(result.code).toBe(0);
+    expect(result.report).toContain('Ratchet: coverage did not decrease.');
+    expect(result.report).toContain("Left out of main's side: 2 files this change deletes.");
+  });
+
+  it('still fails when a remaining file lost coverage', () => {
+    const c = checkouts(['scripts/keep.ts']);
+    const current = summary(c.currentRoot, { 'scripts/keep.ts': [7, 10] });
+    const base = summary(c.baseRoot, { 'scripts/keep.ts': [8, 10], 'scripts/gone.ts': [10, 10] });
+    const result = ratchet(c.input(current, base));
+    expect(result.code).toBe(1);
+    expect(result.report).toContain('Ratchet FAILED');
+    expect(result.report).toContain("Left out of main's side: 1 files this change deletes.");
+  });
+
+  it('keeps counting a base file that still exists but is no longer measured', () => {
+    const c = checkouts(['scripts/keep.ts', 'scripts/excluded.ts']);
+    const current = summary(c.currentRoot, { 'scripts/keep.ts': [8, 10] });
+    const base = summary(c.baseRoot, {
+      'scripts/keep.ts': [8, 10],
+      'scripts/excluded.ts': [10, 10],
+    });
+    const result = ratchet(c.input(current, base));
+    expect(result.code).toBe(1);
+    expect(result.report).toContain('repo statements: 80.00% < main 90.00%');
+    expect(result.report).not.toContain("Left out of main's side");
+  });
+
+  it('counts new files in the current side as before', () => {
+    const c = checkouts(['scripts/keep.ts', 'scripts/new.ts']);
+    const current = summary(c.currentRoot, { 'scripts/keep.ts': [8, 10], 'scripts/new.ts': [0, 10] });
+    const base = summary(c.baseRoot, { 'scripts/keep.ts': [8, 10] });
+    const result = ratchet(c.input(current, base));
+    expect(result.code).toBe(1);
+    expect(result.report).toContain('repo statements: 40.00% < main 80.00%');
+  });
+
+  it('does not fail a package whose files were all deleted', () => {
+    const c = checkouts(['scripts/keep.ts']);
+    const current = summary(c.currentRoot, { 'scripts/keep.ts': [8, 10] });
+    const base = summary(c.baseRoot, { 'scripts/keep.ts': [8, 10], 'packages/icons/a.js': [9, 10] });
+    const result = ratchet(c.input(current, base));
+    expect(result.code).toBe(0);
+    expect(result.report).toContain("Left out of main's side: 1 files this change deletes.");
+  });
+
+  it('still fails a package whose files exist but are no longer measured', () => {
+    const c = checkouts(['scripts/keep.ts', 'packages/icons/a.js']);
+    const current = summary(c.currentRoot, { 'scripts/keep.ts': [8, 10] });
+    const base = summary(c.baseRoot, { 'scripts/keep.ts': [8, 10], 'packages/icons/a.js': [9, 10] });
+    const result = ratchet(c.input(current, base));
+    expect(result.code).toBe(1);
+    expect(result.report).toContain('package packages/icons/: no files measured, main has coverage');
+  });
+
+  it('does not mention deletions when there are none', () => {
+    const c = checkouts(['scripts/keep.ts']);
+    const s = (root: string) => summary(root, { 'scripts/keep.ts': [8, 10] });
+    const result = ratchet(c.input(s(c.currentRoot), s(c.baseRoot)));
+    expect(result.report).not.toContain("Left out of main's side");
   });
 });
