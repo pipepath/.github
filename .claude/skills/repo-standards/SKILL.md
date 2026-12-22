@@ -31,8 +31,8 @@ todos los repos. El verificador (`verify.py`, en esta carpeta) comprueba la regl
 - **Enlaces:** los enlaces y anclas internos tienen que existir.
 - **Secciones del README (`readme-sections`):** el README de la raíz tiene, en este orden, `## Qué es`,
   `## Por qué existe`, `## Cómo funciona en 30 segundos`, `## Estado`, `## Qué leer` y `## Cómo empezar`.
-  Puede sumar otras secciones entre ellas. Avisa (WARN) si falta alguna o está fuera de orden; el
-  interruptor de fase `README_SECTIONS_REQUIRED` lo pasa a FAIL. Quedan exentos los repos con `org-rules/`.
+  Puede sumar otras secciones entre ellas. Falla (FAIL) si falta alguna o está fuera de orden; con el
+  interruptor de fase `README_SECTIONS_REQUIRED` en falso solo avisaría (WARN). Quedan exentos los repos con `org-rules/`.
 - **Documentos de upstream de un fork:** lo que está en `docs/upstream/` no cuenta como documento para
   personas: no se les aplica el largo, la primera línea, el vocabulario de proceso ni los diagramas, y no
   hace falta listarlos en el mapa. Los enlaces hacia ellos sí se revisan.
@@ -129,9 +129,9 @@ todos los repos. El verificador (`verify.py`, en esta carpeta) comprueba la regl
   estilo de bloque es la salida preferida.
 
 - **Herramientas comunes (`shared-tools`):** los repos usan las acciones de `pipepath/.github/actions/`
-  y no copias propias. Avisa (WARN; el interruptor `SHARED_TOOLS_REQUIRED` lo pasa a FAIL) si existe
-  `scripts/ci/dependency-age.ts` o `scripts/ci/coverage-ratchet.ts`; si el repo tiene `pnpm-lock.yaml` o
-  `package-lock.json` y su `ci.yml` no tiene un job `dependency-age` que use
+  y no copias propias. Falla (FAIL; con el interruptor `SHARED_TOOLS_REQUIRED` en falso solo avisaría) si existe
+  `scripts/ci/dependency-age.ts` o `scripts/ci/coverage-ratchet.ts`; si el repo tiene en la raíz `pnpm-lock.yaml`,
+  `package-lock.json` o `go.sum` y su `ci.yml` no tiene un job `dependency-age` que use
   `pipepath/.github/actions/dependency-age@<sha> # <versión>`; o si algún `uses:` de una acción común en un
   workflow de primer nivel tiene un SHA distinto del que fija `standards.yml` para el workflow central.
   Quedan exentos los repos con `org-rules/` y el repo `.github`, que usa sus acciones de forma local.

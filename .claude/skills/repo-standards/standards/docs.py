@@ -37,7 +37,7 @@ def check_files(root, report):
 
 
 # Phase switch: False reports README section problems as warnings, True as failures.
-README_SECTIONS_REQUIRED = False
+README_SECTIONS_REQUIRED = True
 README_SECTIONS = ["## Qué es", "## Por qué existe", "## Cómo funciona en 30 segundos", "## Estado", "## Qué leer",
                    "## Cómo empezar"]
 
