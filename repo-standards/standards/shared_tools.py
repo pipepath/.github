@@ -7,12 +7,12 @@ from pathlib import Path
 from standards import ci
 
 # Phase switch: False reports findings as warnings, True as failures.
-SHARED_TOOLS_REQUIRED = False
+SHARED_TOOLS_REQUIRED = True
 
 EXEMPT_NAMES = (".github",)  # uses its actions locally
 LOCAL_COPIES = ("scripts/ci/dependency-age.ts", "scripts/ci/coverage-ratchet.ts")
-# Lockfiles the dependency-age action reads; a later change adds go.sum.
-DEPENDENCY_LOCKFILES = ("pnpm-lock.yaml", "package-lock.json")
+# Root lockfiles the dependency-age action reads.
+DEPENDENCY_LOCKFILES = ("pnpm-lock.yaml", "package-lock.json", "go.sum")
 AGE_JOB = "dependency-age"
 AGE_ACTION = "pipepath/.github/actions/dependency-age"
 ACTION_REF = re.compile(r"^pipepath/\.github/actions/([\w.-]+)@(\S+)$")
