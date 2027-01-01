@@ -8,4 +8,4 @@ permissions:
   contents: read
 jobs:
   standards:
-    uses: pipepath/.github/.github/workflows/repo-standards.yml@a500bf15ce06d741f440a42fe52b3d014db00a3e # set by /sync-repos
+    uses: pipepath/.github/.github/workflows/repo-standards.yml@47d290809c446f8689d7ccded1d3910fe6571942 # set by /sync-repos
