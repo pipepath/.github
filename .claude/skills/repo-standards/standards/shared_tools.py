@@ -16,6 +16,14 @@ DEPENDENCY_LOCKFILES = ("pnpm-lock.yaml", "package-lock.json", "go.sum")
 AGE_JOB = "dependency-age"
 AGE_ACTION = "pipepath/.github/actions/dependency-age"
 ACTION_REF = re.compile(r"^pipepath/\.github/actions/([\w.-]+)@(\S+)$")
+# The only job `if:` accepted on dependency-age (the event filter the repositories use): it cannot skip the job on
+# a pull request. Any other `if:` is rejected, because the check proves nothing if it can be skipped.
+AGE_IF = "github.event_name == 'pull_request' || github.event_name == 'push'"
+# The `if:` accepted on a step that runs the action: none, AGE_IF, or the filter six repositories use, which skips
+# only manual runs (workflow_dispatch). Any other step `if:` is rejected.
+AGE_STEP_IF = (AGE_IF, "github.event_name != 'workflow_dispatch'")
+# GitHub's default pull_request activity types: a `types:` filter on ci.yml must keep all of them.
+AGE_PR_TYPES = ("opened", "synchronize", "reopened")
 CENTRAL_SHA = re.compile(r"@([0-9a-f]{40})$")
 
 
@@ -42,15 +50,73 @@ def _central_sha(root, report):
     return None
 
 
-def _age_job_ok(wf):
+def _squash(expr):
+    """The expression without the whitespace outside its '...' string literals, which GitHub ignores."""
+    out, quoted = [], False
+    for ch in expr:
+        if ch == "'":
+            quoted = not quoted  # a '' escape toggles twice
+        if quoted or not ch.isspace():
+            out.append(ch)
+    return "".join(out)
+
+
+def _softened(raw):
+    """True for a continue-on-error that is present and not a literal false."""
+    return raw is not None and ci._expr(raw) != "false"
+
+
+def _pr_trigger_problem(wf):
+    """Why ci.yml may not run on every code change of a pull request, or None."""
+    if wf["on"] is None or wf["on_unmodeled"]:
+        return "cannot model `on:`; write it in block style with `pull_request`"
+    if "pull_request" not in wf["on"]:
+        return "must trigger on `pull_request`"
+    pr = wf["on"]["pull_request"]
+    extra = sorted(set(pr) - {"types"})
+    if extra:
+        return "`pull_request` may only filter `types` (found %s)" % ", ".join(extra)
+    if "types" in pr and not set(AGE_PR_TYPES) <= set(pr["types"]):
+        return "`pull_request` types must include %s" % ", ".join(AGE_PR_TYPES)
+    return None
+
+
+def _why_not(cond):
+    """How to describe a rejected `if:`: `always()` cannot skip the job, it is only not accepted."""
+    return ("which this check does not accept" if _squash(ci._expr(cond)) == "always()"
+            else "which can skip it on a pull request")
+
+
+def _age_problem(wf):
+    """Why ci.yml has no dependency-age job that runs, and fails, on every pull request; None when it has one."""
     job = wf["jobs"].get(AGE_JOB)
-    if job is None or job["unparsed"]:
-        return False
-    for ref in job["uses"]:
-        base = ci.unquote(ci.strip_comment(ref).strip())
-        if base.startswith(AGE_ACTION + "@") and not ci._pin_problem(ref):
-            return True
-    return False
+    # Only a real step credits the job: a `uses:` under `with:` or `env:` is an input or a variable.
+    steps = [] if job is None or job["unparsed"] else [
+        st for st in job["steps"] if (st["uses"] or "").startswith(AGE_ACTION + "@")]
+    if not any(st["uses_raw"] is not None and not ci._pin_problem(st["uses_raw"]) for st in steps):
+        return "no job '%s' whose steps use %s@<sha> with a version comment" % (AGE_JOB, AGE_ACTION)
+    trigger = _pr_trigger_problem(wf)
+    if trigger:
+        return "job '%s' does not run on every pull request: ci.yml %s" % (AGE_JOB, trigger)
+    if "needs" in job["props"]:
+        return ("job '%s' must not have `needs:` (found %s): when a needed job fails or is skipped, GitHub skips "
+                "dependency-age, and a skipped job reports success; remove the `needs:`"
+                % (AGE_JOB, ", ".join(job["needs"]) or "an empty or unreadable list"))
+    if _softened(job["continue_on_error"]):
+        return ("job '%s' sets `continue-on-error: %s`, so a dependency that is too new would not fail the check; "
+                "remove it" % (AGE_JOB, job["continue_on_error"]))
+    for st in steps:
+        if _softened(st["continue_on_error"]):
+            return ("the %s step of job '%s' sets `continue-on-error: %s`, so a dependency that is too new would not "
+                    "fail the check; remove it" % (AGE_ACTION, AGE_JOB, st["continue_on_error"]))
+    if job["if"] is not None and _squash(ci._expr(job["if"])) != _squash(AGE_IF):
+        return ("job '%s' has `if: %s`, %s; remove the `if:` or use exactly `if: %s`"
+                % (AGE_JOB, job["if"], _why_not(job["if"]), AGE_IF))
+    for st in steps:
+        if st["if"] is not None and _squash(ci._expr(st["if"])) not in [_squash(f) for f in AGE_STEP_IF]:
+            return ("the %s step has `if: %s`, %s; remove the `if:` or use exactly `if: %s`"
+                    % (AGE_ACTION, st["if"], _why_not(st["if"]), "` or `if: ".join(AGE_STEP_IF)))
+    return None
 
 
 def check_shared_tools(root, report, repo_name=None, required=None):
@@ -70,9 +136,9 @@ def check_shared_tools(root, report, repo_name=None, required=None):
     if any((root / lock).is_file() for lock in DEPENDENCY_LOCKFILES):
         for name, rel, wf in _workflows(root, report):
             if name == ci.CI_WORKFLOW:
-                if not _age_job_ok(wf):
-                    report.add("shared-tools", level, rel, "no job '%s' whose steps use %s@<sha> with a version "
-                               "comment" % (AGE_JOB, AGE_ACTION))
+                problem = _age_problem(wf)
+                if problem:
+                    report.add("shared-tools", level, rel, problem)
                 break
         else:
             report.add("shared-tools", level, ".github/workflows/ci.yml", "no ci.yml with a job '%s'" % AGE_JOB)

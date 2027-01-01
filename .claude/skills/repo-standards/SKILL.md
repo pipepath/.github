@@ -50,15 +50,32 @@ todos los repos. El verificador (`verify.py`, en esta carpeta) comprueba la regl
   salvo los que figuren en `.github/standards-allow.yml`.
 - **Acciones fijadas:** todo `uses:` no local se fija por SHA de 40 hex **y** lleva al final un
   comentario `# versión` (ejemplo: `actions/checkout@<sha> # v7.0.1`). Quedan exentos `./…` y
-  `docker://…@sha256:…`.
+  `docker://…@sha256:…`. Un `uses:` que no está en una sola línea (un bloque `|` o `>`, o un valor vacío que
+  sigue en la línea de abajo) es FAIL, también en un job de `.github/standards-allow.yml`; lo mismo una línea
+  que podría ser un `uses:` escrito de otra forma que la clave simple (entre comillas, una clave entre comillas
+  dobles con escapes, `uses :`, una clave `?`, una etiqueta, un ancla, un alias o una clave `<<`); un valor entre
+  comillas con escapes, como un ítem de matriz `"\\d+"`, no es una clave y no cuenta. Donde va un paso, la lista
+  `steps:` o el job entero, cualquier mapping o lista en línea es FAIL; en otro lugar, solo si nombra `uses` o
+  tiene un escape, alias, ancla, etiqueta, clave `?` o `<<`. Un `uses` dentro de un `with:` o un `env:` es una
+  entrada o una variable, no una acción: no se revisa, salvo en un job que no se puede modelar, donde podría ser
+  un paso.
+- **Jobs que llaman a un workflow reutilizable** (`uses:` a nivel de job): se revisa el pin de la llamada y el de
+  todo otro `uses` del job. Un job así solo puede tener `name`, `uses`, `with`, `secrets`, `strategy`, `needs`,
+  `if`, `concurrency`, `permissions` y `cache-mode` (las claves que GitHub documenta para un job que llama a un
+  workflow reutilizable): con `steps:`, un `uses:` de paso, `runs-on:` u otra clave es FAIL `workflow-parse`, que
+  `.github/standards-allow.yml` no exime. Si no se puede
+  modelar, es FAIL `runs-on` como cualquier job (salvo que figure en la lista de excepciones; en modo público,
+  siempre); un bloque plegado `>` por sí solo no cuenta, porque su contenido se salta igual que el de un `|`.
 - **Job `required`:** vive solo en `.github/workflows/ci.yml` (ni `ci.yaml` ni otro archivo), y su
   `needs` lista todos los demás jobs de ese archivo. Ningún otro job, en ningún archivo, puede llamarse
   `required` por id (en ninguna capitalización) ni por `name:`, tampoco con un `name:` con expresiones
   `${{ }}` que pueda dar `required`: sería un segundo check con ese nombre. Para que el agregado no falle
-  abierto se acepta solo una de tres formas:
-  (a) el job no tiene `if:` (o `success()`), de modo que GitHub lo salta, y el check falla, cuando un
-  `needs` falla; o (b) tiene `if: always()` (también `${{ !cancelled() }}` o `failure()`) **y** un paso
-  cuyo `run: |` (o `|-`; nunca `>`) es exactamente una de las dos formas canónicas: el bloque
+  abierto se acepta solo una de dos formas, y las dos llevan `if: always()` en el job. Cualquier otro `if:` es
+  FAIL: sin `if:` (la antigua forma (a)) o con `success()`, GitHub salta el job cuando un `needs` falla; con
+  `failure()`, cuando un `needs` se cancela y ninguno falla; con `${{ !cancelled() }}`, cuando se cancela la
+  ejecución. Un job saltado se reporta como exitoso aunque sea un check requerido. Las formas aceptadas son
+  (b) `if: always()` **y** un paso cuyo `run: |` (o `|-`; nunca `>`) es exactamente una de las dos formas
+  canónicas: el bloque
   `if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = "true" ]; then … exit 1; fi`
   (el de `templates/github/workflows/ci.yml`), o la de spawn-control (una variable de entorno
   `${{ needs.<job>.result }}` por cada `needs`, un `ok=false`, el `if` de evento y de `= "success"` que
@@ -70,17 +87,19 @@ todos los repos. El verificador (`verify.py`, en esta carpeta) comprueba la regl
   `run: |` es exactamente
   `if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "true" ]; then … exit 1; fi`
   seguido de `if [ "$CI_RESULT" != "success" ]; then … exit 1; fi` (cada `…` es un `echo` opcional). Así un
-  job saltado solo pasa porque `ci` lo decidió. Para que nada cambie cómo corre ese paso, en la forma (c)
-  `required` tiene un solo paso, el `runs-on` canónico y solo las claves `name` (si existe, `required`),
-  `needs`, `if`, `runs-on`, `timeout-minutes` y `steps`; `ci` no es una llamada a un workflow reutilizable
-  ni tiene pasos con `continue-on-error`; ningún otro job se llama `ci` (ni con otra capitalización ni
-  como `name:`); y el workflow no tiene `defaults.run.shell` ni, en su `env:`,
-  `BASH_*`, `ENV`, `PATH`, `LD_*`, `DOCKER_*`, `SHELLOPTS`, `BASHOPTS`, `IFS`, `PS4`, `GLOBIGNORE`,
-  `CDPATH`, `CI_RESULT` o nombres que no sean simples. Lo que hacen los pasos de `ci` no se verifica: es
-  la decisión del repo. Un `echo ok`, un chequeo solo de `failure` (una
+  job saltado solo pasa porque `ci` lo decidió. Para que nada cambie cómo corre el paso del chequeo, en las
+  dos formas `required` tiene un solo paso y el `runs-on` canónico (aunque el job figure en
+  `.github/standards-allow.yml`), no tiene `env:` ni `container:` (en la forma de spawn-control, las variables
+  del `env:` del paso tampoco pueden tener los nombres que se listan a continuación), y el workflow no tiene
+  `defaults.run.shell` ni, en su `env:`, `BASH_*`, `ENV`, `PATH`, `LD_*`, `DOCKER_*`, `SHELLOPTS`, `BASHOPTS`,
+  `IFS`, `PS4`, `GLOBIGNORE`, `CDPATH`, `CI_RESULT` o nombres que no sean simples. En la forma (c), además,
+  `required` tiene solo las claves `name` (si existe, `required`), `needs`, `if`, `runs-on`,
+  `timeout-minutes` y `steps`; `ci` no es una llamada a un workflow reutilizable ni tiene pasos con
+  `continue-on-error`; y ningún otro job se llama `ci` (ni con otra capitalización ni como `name:`). Lo que
+  hacen los pasos de `ci` no se verifica: es la decisión del repo. Un `echo ok`, un chequeo solo de `failure` (una
   cancelación se cuela), un `|| true` o cualquier otra forma es FAIL. El paso y el job no pueden tener
-  `continue-on-error`, `shell:`, `working-directory`, `timeout-minutes: 0`, `strategy`, ni un `if:` que no
-  sea los anteriores. Sin `if:` el job vuelve a ser la forma (a).
+  `continue-on-error`, `shell:`, `working-directory`, `timeout-minutes: 0` ni `strategy`, y el paso no
+  puede tener `if:`.
 - **gitleaks:** queda cubierto de una de dos maneras. (1) **Estructural:** `.github/workflows/standards.yml`
   llama al workflow central, que corre gitleaks con la imagen fijada por digest sobre el historial
   completo del repo que llama (`fetch-depth: 0`, `persist-credentials: false`) con código que el repo no
@@ -111,28 +130,64 @@ todos los repos. El verificador (`verify.py`, en esta carpeta) comprueba la regl
   de rama; no va dentro de `required.needs`.
 - **Estructura del workflow:** solo cuentan los archivos `.github/workflows/*.yml` y `*.yaml` de primer
   nivel (los demás GitHub no los ejecuta). Un job repetido, una clave repetida (en el archivo, en un job o
-  en un paso), un `needs` a sí mismo, a un job que no existe o con ciclo, y un archivo con varios
-  documentos YAML son FAIL: GitHub y este analizador podrían leerlos distinto, o GitHub rechazaría el
-  workflow.
+  en un paso), un `needs` a sí mismo, a un job que no existe o con ciclo, un archivo con varios
+  documentos YAML, una línea `---` o `...` con algo más que un comentario, y un archivo sin ningún job que se
+  pueda leer son FAIL: GitHub y este analizador podrían leerlos distinto, o GitHub rechazaría el workflow.
 - **Lo que el analizador no modela** produce **FAIL**, nunca WARN. Dentro de `jobs:`, toda línea que no
   sea contenido de un bloque `|`, un ítem de `needs`, un escalar simple en una lista o un `clave: valor`
   con clave simple (`[A-Za-z0-9_.-]`, sin espacio antes de `:`) hace que el job no se pueda modelar: claves
-  entre comillas o con escapes, `clave : valor`, claves complejas `?`, etiquetas `!`/`!!` (también
-  `if: !cancelled()` sin `${{ }}`), anclas, alias y claves de mezcla `<<`, bloques plegados `>`, flow
-  mappings salvo en `with`, `env` y `permissions`, continuaciones de un escalar en otra línea, un `name:`
-  del job que no sea un escalar de una línea sin escapes, matrices y `runs-on` como lista. Un id de job con
-  escapes, un tab en la indentación, un separador de línea Unicode (U+0085, U+2028, U+2029) en cualquier
-  parte del archivo, y un `defaults:` o `env:` del workflow que no sea un mapping de bloque con claves
-  simples hacen que no se pueda modelar el archivo entero, igual que uno ilegible o con `jobs:` sin jobs
-  reconocibles: el check bloquea, así que ante la duda falla. Un job que no se puede modelar solo se acepta si su
-  clave exacta `<archivo>/<job>` figura en `.github/standards-allow.yml` con motivo; reescribirlo en
-  estilo de bloque es la salida preferida.
+  entre comillas o con escapes, `clave : valor`, claves complejas `?`, bloques plegados `>`, flow
+  mappings salvo en `with`, `env` y `permissions`, un `name:` del job que no sea un escalar de una línea sin
+  escapes, matrices y `runs-on` como lista. Un id de job con escapes, un tab en la indentación, un separador
+  de línea Unicode (U+0085, U+2028, U+2029) o un carácter de espacio que no sea el espacio o el tab (como
+  U+00A0 o U+3000) en cualquier parte del archivo, y un `defaults:` o `env:` del workflow que no sea un mapping
+  de bloque con claves simples hacen que no se pueda modelar el archivo entero, igual que uno ilegible o sin
+  ningún job reconocible: el check bloquea, así que ante la duda falla. Lo que queda fuera del subconjunto de YAML
+  de abajo es FAIL `workflow-parse` del archivo entero, en cualquier sección (`on:`, `jobs:`, `env:`, …), y la lista
+  de excepciones no lo exime; en `on:`, además, el `on:` no se puede modelar. Un job que no se puede modelar solo se
+  acepta si su clave exacta `<archivo>/<job>` figura en `.github/standards-allow.yml` con motivo, y aun así se
+  revisa el pin de todo `uses` que aparezca en sus líneas (también dentro de bloques `|`, y también las claves que
+  podrían ser un `uses:` escrito de otra forma), porque el parser pudo leer mal dónde empieza un paso. Ese FAIL cita
+  la línea y dice que todo `uses:` del job (también en sus scripts `run`) se revisa; reescribirlo en estilo de
+  bloque es la salida.
+- **Subconjunto de YAML que el check acepta** (el check no intenta leer YAML como libyaml: rechaza lo que no
+  modela). Cada línea, fuera del contenido de un bloque `|`/`>`, es ítems `- ` opcionales, una clave (simple o
+  entre comillas) seguida de `: ` si la hay, y un valor que sea:
+  - un escalar simple que termina en su línea (puede llevar `&&`, `!=`, `*`, comillas o corchetes en el medio,
+    como `run: test -f a && echo "ok"` o `if: github.ref != 'refs/heads/main'`). Una línea siguiente con más
+    sangría que su clave (o que su `- `) sería su continuación para YAML, también si empieza con `- `, y es FAIL;
+    un comentario con más sangría no cuenta;
+  - un bloque `|` o `>` (su contenido, más sangrado, no se lee como estructura);
+  - un valor entre comillas que cierra en la misma línea, seguido a lo sumo de un comentario;
+  - una colección en línea `[a, b]` o `{clave: valor, otra: valor}` que abre y cierra en la misma línea, sin nada
+    anidado, con `,` entre ítems y `: ` (dos puntos y espacio) entre clave y valor. Cada ítem, clave o valor es una
+    palabra simple (letras, dígitos y `_ . / @ $ ( ) - *`, con espacios en el medio; sin `:` ni `#`, y que no
+    empiece con `*`, `@` o `- `), o un texto entre comillas simples sin `'` adentro o entre comillas dobles sin
+    `"` ni `\` adentro. Sirven `needs: [build, test]`, `with: { fetch-depth: 0, persist-credentials: false }`,
+    `tags: ['v*']` y `{}`.
+
+  Es FAIL `workflow-parse`, entre otros:
+  - un ancla `&x`, un alias `*x`, una etiqueta `!x`, `!!str` o `!<…>`, o una clave `<<:` donde empieza una clave
+    o un valor; por ejemplo, `if: !cancelled()` sin `${{ }}`;
+  - una comilla o una colección que no cierra en su línea;
+  - texto después de un valor entre comillas;
+  - un valor que empieza con `%`, `@`, `` ` ``, `,`, `]` o `}`;
+  - una colección anidada o con `#`, `?`, una coma final o un `:` sin espacio, como `{a: [b]}`, `[a:b]` o
+    `schedule: [{cron: '0 6 * * 1'}]`.
+
+  Lo que no entra se escribe en estilo de bloque (una clave por línea y listas con `- `).
 
 - **Herramientas comunes (`shared-tools`):** los repos usan las acciones de `pipepath/.github/actions/`
   y no copias propias. Falla (FAIL; con el interruptor `SHARED_TOOLS_REQUIRED` en falso solo avisaría) si existe
   `scripts/ci/dependency-age.ts` o `scripts/ci/coverage-ratchet.ts`; si el repo tiene en la raíz `pnpm-lock.yaml`,
   `package-lock.json` o `go.sum` y su `ci.yml` no tiene un job `dependency-age` que use
-  `pipepath/.github/actions/dependency-age@<sha> # <versión>`; o si algún `uses:` de una acción común en un
+  `pipepath/.github/actions/dependency-age@<sha> # <versión>`; si ese job, o el paso de la acción, tiene un
+  `continue-on-error` que no sea `false`; si el job tiene un `if:` que no sea exactamente
+  `github.event_name == 'pull_request' || github.event_name == 'push'` (otro podría saltarlo en un PR); si el
+  paso de la acción tiene un `if:` que no sea ese mismo o `github.event_name != 'workflow_dispatch'`; si el job
+  tiene `needs:` (si un job necesitado falla o se salta, GitHub salta `dependency-age`); si `ci.yml` no dispara en
+  `pull_request`, le da un valor en línea que no sea vacío, `null` o `~`, o lo filtra por algo que no sea `types`
+  (que debe incluir `opened`, `synchronize` y `reopened`); o si algún `uses:` de una acción común en un
   workflow de primer nivel tiene un SHA distinto del que fija `standards.yml` para el workflow central.
   Quedan exentos los repos con `org-rules/` y el repo `.github`, que usa sus acciones de forma local.
 
@@ -143,7 +198,8 @@ Lo que es igual en todos los repos vive como acción compuesta en `pipepath/.git
 con el comentario `# set by /sync-repos`; `/sync-repos` mueve los dos juntos. Un cambio en una acción se
 distribuye con una versión nueva de este skill.
 
-- **`dependency-age`** (regla 16): un job propio en `ci.yml`, dentro de `required.needs`, con un solo paso.
+- **`dependency-age`** (regla 16): un job propio en `ci.yml`, dentro de `required.needs` y sin `needs:` propio,
+  con un paso que use la acción (puede tener otros pasos, como spawn-web y spawn-protocol).
   La acción hace su checkout, calcula la base (la del PR o el commit anterior del push) y falla cerrado si
   no puede.
 
