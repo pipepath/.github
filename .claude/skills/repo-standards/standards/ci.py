@@ -30,9 +30,27 @@ KEY_VALUE = re.compile(r"^([\w.-]+):(?:\s+(.*))?$")
 TOP_KEY = re.compile(r"""^['"]?([\w.-]+)['"]?\s*:(.*)$""")
 BLOCK_SCALAR = re.compile(r"^[|>](?:[+-]\d?|\d[+-]?)?$")
 ALIAS_VALUE = re.compile(r"^[&*][A-Za-z_][\w-]*(?:\s|$)")
-JOBS_KEY = re.compile(r"""^['"]?jobs['"]?\s*:(.*)$""")
 # A quoted spelling of a key this checker relies on: YAML-equal to the plain key, invisible to KEY_VALUE.
 QUOTED_KEY = re.compile(r"""^['"](?:uses|run|runs-on|needs|continue-on-error|if|steps|with|shell|strategy|env|secrets)['"]\s*:""")
+# A job line (outside `with:` and `env:`) that may hold a `uses:` key this parser does not read as a plain key: a
+# complex key, a tag, an alias, an anchor or a merge key, `uses :`, a quoted key, a double-quoted key with an escape
+# (only as a key: a quoted value such as a matrix item `"\\d+"` is not one), or a flow collection that mentions
+# `uses` or holds anything that could spell it (an escape, an alias, an anchor, a tag, a `?` key or a `<<` merge).
+# Its action could not be pin-checked, so it is a pinned-actions FAIL. Where a step, the steps list or the whole job
+# goes, any flow collection fails (FLOW_START), whatever it holds.
+HIDDEN_USES = re.compile(
+    r"""^(?:[?!*&]|<<|uses\s+:|'uses'\s*:|"uses"\s*:|"(?:[^"\\]|\\.)*\\.(?:[^"\\]|\\.)*"\s*:"""
+    r"""|[{\[].*(?:\buses\b|\\|\*|&|!|\?|<<))""")
+# Item indicators at the start of a raw line (`- `, `- - `), before HIDDEN_USES reads it as a key.
+ITEM_PREFIX = re.compile(r"^(?:-(?:[ \t]+|$))+")
+# Any `uses` key token in a raw line (plain, quoted, in a flow collection, after `-`, `{`, `,`, `[` or `?`), used to
+# scan every raw line of a job the parser could not model.
+RAW_USES = re.compile(r"""(?:^|[\s{,\[?-])(?:"uses"|'uses'|uses)\s*:""")
+FLOW_START = ("{", "[")
+# Inline values `pull_request` and `push` may have and still be unfiltered (YAML null); other inline values there
+# (an alias, anchor, tag or scalar) hide their filters. Other events are not modeled.
+NULL_VALUES = ("", "null", "Null", "NULL", "~")
+FILTERED_EVENTS = ("pull_request", "push")
 
 # YAML 1.1 line breaks that this line parser would read as part of one line (for example, inside a comment).
 LINE_SEPARATORS = ("\x85", "\u2028", "\u2029")
@@ -42,7 +60,17 @@ FLOW_MAP_KEYS = {"with", "env", "permissions"}
 PLAIN_NAME = re.compile(r"""^(?:'(?:[^']|'')*'|"[^"\\]*"|[^\s!&*|>{}\[\]%@`'"#][^#]*)$""")
 CI_WORKFLOW = "ci.yml"
 
-JOB_SAFE_IF = {"always()", "success()", "true"}
+# `if:` values with which GitHub can skip `required` (when it is skipped, why); a skipped job reports success, even
+# as a required check, so none of them is a usable aggregate. No `if:` is the old form (a) (an implied `success()`).
+REQ_SKIPPED_IF = {
+    None: "when a need fails",
+    "success()": "when a need fails",
+    "true": "when a need fails",
+    "failure()": "when a need is cancelled and none failed",
+    "!cancelled()": "when the run is cancelled",
+}
+# The only `if:` with which `required` runs in every case, so its step can fail the check.
+REQ_RUNS_IF = {"always()"}
 NOT_SET = {"", "false"}
 RESULT_VAR = re.compile(r"^\$\{\{\s*needs\.([\w-]+)\.result\s*\}\}$")
 # `required` check step, canonical form 1: one expression over all needed results.
@@ -85,14 +113,173 @@ def _value(line):
     return line.split(":", 1)[1].strip()
 
 
+def _quoted_end(text, i):
+    """Index of the quote that closes the quoted scalar opening at text[i], or None if it does not close here."""
+    q, i = text[i], i + 1
+    while i < len(text):
+        if q == '"' and text[i] == "\\":
+            i += 2
+        elif text[i] == q:
+            if q == "'" and text[i + 1:i + 2] == "'":
+                i += 2  # '' is an escaped quote in a single-quoted scalar
+            else:
+                return i
+        else:
+            i += 1
+    return None
+
+
+# The YAML subset this check models, line by line (see _syntax_problem). Anything else in a workflow is a
+# workflow-parse FAIL for the whole file, which no allowlist entry can exempt: the check does not try to read YAML
+# the way libyaml does, it refuses what it does not model.
+CONTINUES = "a quoted value or flow collection continues on the next line"
+PROPERTIES = "a YAML anchor, alias, tag or merge key (`&name`, `*name`, `!tag`, `<<:`)"
+FLOW_SUBSET = ("a flow collection this check does not model (write `[a, b]` or `{k: v}` on one line, with plain words "
+               "or quoted strings without quotes or backslashes inside, or use block style)")
+AFTER_NODE = "text after a quoted value or a flow collection"
+RESERVED = "a value that starts with a reserved or flow indicator"
+# A plain word inside a flow collection: letters, digits and `_ . / @ $ ( ) - *`, with inner spaces; never `:` or
+# `#`, and not starting like an alias (`*`), a reserved indicator (`@`) or a block item (`- `).
+FLOW_WORD = re.compile(r"(?![*@]|-(?:[ ,\]}]|$))[A-Za-z0-9_./@$()*-]+(?: +[A-Za-z0-9_./@$()*-]+)*")
+MERGE_KEY = re.compile(r"<<[ \t]*:(?:[ \t]|$)")
+
+
+def _skip_blanks(text, i):
+    while i < len(text) and text[i] in " \t":
+        i += 1
+    return i
+
+
+def _token_end(text, i):
+    """Index just past the node property (`!tag`, `!<verbatim tag>`, `&anchor`) or alias (`*name`) at text[i]."""
+    if text.startswith("!<", i):
+        end = text.find(">", i)
+        return len(text) if end < 0 else end + 1
+    i += 1
+    while i < len(text) and text[i] not in " \t" and not (text[i] == ":" and text[i + 1:i + 2] in ("", " ", "\t")):
+        i += 1
+    return i
+
+
+def _flow_scalar(text, j):
+    """(end, problem) for one item, key or value of a flow collection at text[j]: a plain word, a single-quoted
+    string without `'` inside, or a double-quoted string without `"` or a backslash inside."""
+    if text[j] in "'\"":
+        end = text.find(text[j], j + 1)
+        if end < 0:
+            return None, CONTINUES
+        if (text[j] == "'" and text[end + 1:end + 2] == "'") or (text[j] == '"' and "\\" in text[j + 1:end]):
+            return None, FLOW_SUBSET
+        return end + 1, None
+    m = FLOW_WORD.match(text, j)
+    return (m.end(), None) if m else (None, FLOW_SUBSET)
+
+
+def _flow_problem(text, i):
+    """(end, problem) for the flow collection opening at text[i]: `end` is the index of its closing bracket when it
+    is in the subset (one line; `,` between items and `: ` between a key and its value; each a _flow_scalar)."""
+    close = "]" if text[i] == "[" else "}"
+    j, first = i + 1, True
+    while True:
+        j = _skip_blanks(text, j)
+        if j >= len(text):
+            return None, CONTINUES
+        if first and text[j] == close:
+            return j, None
+        j, problem = _flow_scalar(text, j)
+        if problem:
+            return None, problem
+        if close == "}":
+            j = _skip_blanks(text, j)
+            if j >= len(text):
+                return None, CONTINUES
+            if text[j:j + 2] != ": ":
+                return None, FLOW_SUBSET
+            j = _skip_blanks(text, j + 1)
+            if j >= len(text):
+                return None, CONTINUES
+            j, problem = _flow_scalar(text, j)
+            if problem:
+                return None, problem
+        j = _skip_blanks(text, j)
+        if j >= len(text):
+            return None, CONTINUES
+        if text[j] == close:
+            return j, None
+        if text[j] != ",":
+            return None, FLOW_SUBSET
+        j, first = j + 1, False
+
+
+def _syntax_problem(line):
+    return _line_scan(line)[0]
+
+
+def _line_scan(line):
+    """(problem, owner) for this line, with `problem` as described below. `owner` is the index, in the stripped
+    line, of the key or the `- `/`? `/`: ` indicator whose value is a plain scalar ending the line, or None: a deeper
+    line after it would be a continuation of that plain scalar (see parse_workflow).
+
+    Why this line (stripped, outside block-scalar content) is outside the YAML subset this check models, or
+    None. The subset: `- ` items, then a plain or quoted key and `: `, then a value that is a plain scalar, a block
+    scalar header, a quoted scalar that closes on this line, or a flow collection in the FLOW_WORD subset; a comment
+    may follow. Node properties and aliases (`&`, `*`, `!` where a node starts) and `<<:` merge keys are refused,
+    and so is a quoted scalar or flow collection that does not close on this line (CONTINUES, reported first: YAML
+    would read the next lines as part of it). A plain scalar cannot hold `: ` nor open a quote, so the `&&`, `*`,
+    `!`, quotes and brackets inside one are ordinary characters."""
+    v, i, props, owner = line.strip(" \t"), 0, None, None
+    while True:
+        j = _skip_blanks(v, i)
+        if j >= len(v) or v[j] == "#":
+            return props, None
+        ch = v[j]
+        if ch in "-?:" and v[j + 1:j + 2] in ("", " ", "\t"):
+            i, owner = j + 1, j  # an item, an explicit key or an explicit value
+            continue
+        if ch in "&*!":
+            props, i = props or PROPERTIES, _token_end(v, j)
+            continue
+        if MERGE_KEY.match(v, j):
+            props, i = props or PROPERTIES, j + 2
+            continue
+        if ch in "'\"":
+            end, flow = _quoted_end(v, j), False
+            if end is None:
+                return CONTINUES, None
+        elif ch in "[{":
+            end, problem = _flow_problem(v, j)
+            if problem:
+                return problem, None
+            flow = True
+        elif ch in "]},%@`":
+            return props or RESERVED, None
+        else:
+            sep = re.search(r":(?=[ \t]|$)|[ \t]#", v[j:])
+            if sep is None or sep.group() != ":":
+                # a plain value, maybe with a comment (a `|`/`>` header starts a block scalar, not a plain value)
+                return props, (None if ch in "|>" else owner)
+            i, owner = j + sep.start() + 1, j  # a plain key: its value follows
+            continue
+        # after a quoted scalar or a flow collection: nothing, a comment, or (a quoted key) its `: `
+        k = _skip_blanks(v, end + 1)
+        if k >= len(v) or (v[k] == "#" and k > end + 1):
+            return props, None
+        if v[k] == ":" and v[k + 1:k + 2] in ("", " ", "\t") and not flow:
+            i, owner = k + 1, j
+            continue
+        return props or (FLOW_SUBSET if flow else AFTER_NODE), None
+
+
 def _new_job():
-    return {"runs_on": None, "uses": [], "steps": [], "needs": [], "unparsed": False, "job_uses": None,
+    return {"runs_on": None, "uses": [], "bad_uses": [], "input_uses": [], "steps": [], "needs": [], "unparsed": False,
+            "structure": None, "job_uses": None, "raw": [], "uses_lines": set(),
             "reason": "", "continue_on_error": None, "if": None, "strategy": False,
             "keys": set(), "timeouts": [], "dups": [], "flow": [], "props": set(), "name": None}
 
 
 def _new_step():
-    return {"run": None, "run_block": False, "run_style": None, "uses": None, "continue_on_error": None, "if": None,
+    return {"run": None, "run_block": False, "run_style": None, "uses": None, "uses_raw": None,
+            "continue_on_error": None, "if": None,
             "shell": None, "fetch0": False, "env": {}, "env_flow": False, "dups": [], "keys": set()}
 
 
@@ -110,13 +297,29 @@ def may_name(name, target):
     return re.fullmatch(".*".join(re.escape(p) for p in parts), target, re.IGNORECASE | re.DOTALL) is not None
 
 
-def _flag(job, reason):
+def _flag(job, reason, block=False):
+    """Mark the job as one this check cannot model. `job["structure"]` keeps the first reason that may also hide its
+    structure: every reason but a folded block scalar (`block`), whose lines are skipped as block content exactly
+    like a literal one's."""
     job["unparsed"] = True
     job["reason"] = job["reason"] or reason
+    if not block:
+        job["structure"] = job["structure"] or reason
 
 
 def _list(val):
-    return [unquote(n.strip()) for n in strip_comment(val).strip("[]").split(",") if n.strip()]
+    """Items of a one-line flow sequence (or a single scalar); a `,` inside a quoted item does not split it."""
+    items, buf, quote = [], "", None
+    for ch in strip_comment(val).strip("[]"):
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == ",":
+            items, buf = items + [buf], ""
+            continue
+        buf += ch
+    return [unquote(n.strip()) for n in items + [buf] if n.strip()]
 
 
 def _expr(raw):
@@ -168,11 +371,6 @@ def _flow_map(val):
     return out
 
 
-def has_jobs_key(text):
-    return any(JOBS_KEY.match(line.strip()) for line in text.replace("\r\n", "\n").split("\n")
-               if line.strip() and not line.lstrip().startswith("#"))
-
-
 def _filter_values(val):
     val = strip_comment(val).strip()
     if val.startswith("["):
@@ -187,7 +385,11 @@ def parse_workflow(text):
     if any(ch in text for ch in LINE_SEPARATORS):
         wf_notes.append("contains a Unicode line separator (U+0085, U+2028 or U+2029), which YAML may read as a line "
                         "break")
-    contentful = [len(l) - len(l.lstrip(" ")) for l in lines if l.strip() and not l.lstrip().startswith("#")]
+    if any(ch.isspace() and ch not in " \t\n\r" and ch not in LINE_SEPARATORS for ch in text):
+        wf_notes.append("contains a whitespace character other than space and tab (for example U+00A0 or U+3000), "
+                        "which YAML reads as content and this check would read as a blank")
+    contentful = [len(l) - len(l.lstrip(" ")) for l in lines
+                  if l.strip(" \t") and not l.lstrip(" \t").startswith("#")]
     base = min(contentful) if contentful else 0
     wf = {"jobs": {}, "notes": [], "on": None, "on_unmodeled": False, "defaults_shell": False, "env_keys": set(),
           "env_unmodeled": False}
@@ -198,24 +400,41 @@ def parse_workflow(text):
     block_col, block_target, needs_open = None, None, False
     steps_open, step_indent, step, step_col, nested, nested_keys = False, None, None, None, None, set()
     on_ind = on_event = on_filter = None
+    late_flags = []  # (job, reason) for a line outside the subset: the file fails, and its job is not modeled
+    plain_col = None  # column of the key or `- ` whose plain value ended the last line: deeper lines continue it
     for raw in lines:
-        if not raw.strip():
+        if not raw.strip(" \t"):
             continue
         indent = len(raw) - len(raw.lstrip(" ")) - base
         if block_col is not None:
             if indent > block_col:
                 if block_target is not None:
                     block_target.append(raw.strip())
+                if cur is not None:
+                    jobs[cur]["raw"].append(raw)  # scanned if the job cannot be modeled (the block may be fake)
                 continue
             block_col = None
         if "\t" in raw[:len(raw) - len(raw.lstrip(" \t"))] and "indents a line with a tab" not in notes:
             notes.append("indents a line with a tab")  # outside block scalars, where YAML forbids it
-        if raw.lstrip().startswith("#"):
+        if raw.lstrip(" \t").startswith("#"):
             continue
-        line = raw.strip()
+        line = raw.strip(" \t")
+        if plain_col is not None and indent > plain_col:
+            # YAML reads a deeper line after a plain value as part of that value, a `- ` item included
+            notes.append("a plain value continues on a deeper line, which YAML reads as part of it (%r)" % line)
+            if section == "on" and not in_jobs:
+                wf["on_unmodeled"] = True
+            if in_jobs and cur is not None:
+                late_flags.append((jobs[cur], "a plain value continues on a deeper line (%r)" % line))
+        syntax, owner = _line_scan(line)
+        plain_col = None if owner is None else len(raw) - len(raw.lstrip(" \t")) - base + owner
+        if syntax:
+            notes.append("%s (%r)" % (syntax, line))  # in any section; the allowlist cannot exempt it
         if indent <= 0:
             cur, job_indent, prop_indent, step, steps_open, section, in_jobs = None, None, None, None, False, None, False
-            if line == "---" or line.startswith("--- ") or line == "...":
+            if line in ("---", "...") or line.startswith(("--- ", "---\t", "... ", "...\t")):
+                if strip_comment(line) not in ("---", "..."):
+                    notes.append("content on a document marker line is not modeled (%r)" % line)
                 if seen_content:
                     notes.append("multi-document YAML (--- or ...) is not modeled")
                 continue
@@ -225,6 +444,10 @@ def parse_workflow(text):
                 notes.append("cannot model top-level line %r" % line)
                 continue
             section, rest = km.group(1), strip_comment(km.group(2)).strip()
+            if syntax and section == "on":
+                wf["on_unmodeled"] = True
+            if BLOCK_SCALAR.match(rest):
+                block_col, block_target = 0, None  # its content is not structure
             if section in top_keys:
                 notes.append("duplicate top-level key %r (parsers may pick different values)" % section)
             top_keys.add(section)
@@ -247,7 +470,14 @@ def parse_workflow(text):
                     wf["on"] = {unquote(rest): {}}
             continue
         if not in_jobs:
-            km = KEY_VALUE.match(strip_comment(line[2:].lstrip() if line.startswith("- ") else line))
+            item = line[2:].lstrip() if line.startswith("- ") else line
+            km = KEY_VALUE.match(strip_comment(item))
+            if syntax and section == "on":
+                wf["on_unmodeled"] = True  # the triggers after it may be part of the value
+            if km and BLOCK_SCALAR.match(strip_comment(km.group(2) or "").strip()):
+                block_col, block_target = indent + len(line) - len(item), None  # its content is not structure
+            elif BLOCK_SCALAR.match(strip_comment(item).strip()):
+                block_col, block_target = indent, None  # a `- |` item
             if section == "defaults":
                 dval = strip_comment(km.group(2) or "").strip() if km else ""
                 if not km or line.startswith("- ") or dval[:1] in ("{", "[", "&", "*", "!", "|", ">"):
@@ -277,6 +507,8 @@ def parse_workflow(text):
                                 wf["on_unmodeled"] = True
                             else:
                                 wf["on"][on_event] = {k: _filter_values(v) for k, v in fm.items()}
+                        elif on_event in FILTERED_EVENTS and val not in NULL_VALUES:
+                            wf["on_unmodeled"] = True  # an alias, anchor, tag or scalar: its filters are not modeled
                     else:
                         wf["on_unmodeled"] = True
                 elif on_event is not None and indent > on_ind:
@@ -303,12 +535,19 @@ def parse_workflow(text):
             if cur in jobs:
                 notes.append("job %r is defined twice (parsers may pick different definitions)" % cur)
             jobs[cur] = _new_job()
-            if (m.group(4) or "").strip():
+            jobs[cur]["raw"].append(raw)
+            if syntax:
+                late_flags.append((jobs[cur], "%s (%r)" % (syntax, line)))
+            inline = strip_comment(m.group(4) or "").strip()
+            if inline:
                 _flag(jobs[cur], "job is not a block mapping (flow mapping or alias)")
+                if inline[:1] in FLOW_START or HIDDEN_USES.match(inline):  # it may call a workflow or hold a step
+                    jobs[cur]["bad_uses"].append((line, "key"))
             continue
         if cur is None:
             continue
         job = jobs[cur]
+        job["raw"].append(raw)
         if prop_indent is None:
             prop_indent = indent
         if job.get("_ro_open"):
@@ -316,8 +555,10 @@ def parse_workflow(text):
                 _flag(job, "runs-on continues on a following line (plain-scalar continuation)")
             else:
                 job["_ro_open"] = False
-        is_item = line.startswith("- ")
+        is_item = line.startswith("- ") or line == "-"  # a lone `-` starts an item whose mapping follows below
         body = line[2:].lstrip() if is_item else line
+        if syntax:
+            late_flags.append((job, "%s (%r)" % (syntax, line)))  # after the line's own, more specific reason
         if needs_open and is_item and not KEY_VALUE.match(body) and indent >= prop_indent:
             job["needs"].append(unquote(strip_comment(body)))
             continue
@@ -334,7 +575,7 @@ def parse_workflow(text):
         if val[:1] == "{" and not (key in FLOW_MAP_KEYS and _flow_map(val) is not None):
             _flag(job, "a flow mapping this check cannot model (%r)" % line)
         if val[:1] == ">":
-            _flag(job, "a folded block scalar (%r)" % line)
+            _flag(job, "a folded block scalar (%r)" % line, block=BLOCK_SCALAR.match(val) is not None)
         if key:
             job["keys"].add(key)
             if key == "timeout-minutes":
@@ -357,6 +598,8 @@ def parse_workflow(text):
             nested, nested_keys = None, set()
         if QUOTED_KEY.match(body):
             _flag(job, "uses a quoted spelling of a key this check relies on")
+        if indent == prop_indent and not is_item:
+            job["_prop"] = key  # None for a key this parser cannot read: it still ends a job-level `with:`/`env:`
         if indent == prop_indent and not is_item and key:
             seen = job.setdefault("_seen", set())
             if key in seen:
@@ -371,6 +614,20 @@ def parse_workflow(text):
             if key in step["keys"]:
                 step["dups"].append(key)
             step["keys"].add(key)
+        # Inside a `with:` or `env:` block (of a step or of the job) a `uses` key is an input or a variable, not an
+        # action: it is neither pin-checked nor credited.
+        under_map = ((step is not None and not at_step and nested in ("with", "env") and indent > step_col)
+                     or (step is None and job.get("_prop") in ("with", "env") and indent > prop_indent))
+        if under_map:
+            if key == "uses" or HIDDEN_USES.match(body):
+                job["input_uses"].append(line)  # reported only if the job cannot be modeled (it may be a step)
+        elif (HIDDEN_USES.match(body)
+              or (body[:1] in FLOW_START and ((indent == prop_indent and not is_item) or job.get("_prop") == "steps"))
+              or (key == "steps" and (val[:1] in FLOW_START or HIDDEN_USES.match(val)))):
+            job["bad_uses"].append((line, "key"))  # a flow where a step, the steps or the job body goes: any content
+        if key == "uses" and (not val or val[0] in "|>") and not under_map:
+            # A block scalar or an empty value (continued below) is not read, so its pin cannot be checked.
+            job["bad_uses"].append((line, "value"))
         if BLOCK_SCALAR.match(val):
             block_col = key_col
             block_target = None
@@ -386,7 +643,8 @@ def parse_workflow(text):
             continue
         if ALIAS_VALUE.match(val) or ALIAS_VALUE.match(body) or body.startswith("<<:"):
             _flag(job, "uses YAML anchors or aliases")
-        if key == "uses":
+        if key == "uses" and val and not under_map:
+            job["uses_lines"].add(line)
             raw_uses = _value(body)
             if indent == prop_indent and not is_item:
                 job["job_uses"] = raw_uses
@@ -397,6 +655,7 @@ def parse_workflow(text):
                 step["run"] = [val]
             elif key == "uses":
                 step["uses"] = unquote(strip_comment(_value(body)).strip())
+                step["uses_raw"] = _value(body)
             elif key == "continue-on-error":
                 step["continue_on_error"] = val
             elif key == "if":
@@ -448,12 +707,41 @@ def parse_workflow(text):
                 job["if"] = val
             elif key == "strategy":
                 job["strategy"] = True
+    for job, reason in late_flags:
+        _flag(job, reason)
     if wf["env_unmodeled"]:
         notes.append("workflow `env` is not a block mapping of plain keys")
     for job in jobs.values():
         job.pop("_seen", None)
         job.pop("_ro_open", None)
+        job.pop("_prop", None)
+        if job["unparsed"]:  # the parser state may be wrong: an input named `uses` may really be a step
+            job["bad_uses"].extend((line, "input") for line in job["input_uses"])
+            _scan_raw_uses(job)
+        job.pop("raw", None)
+        job.pop("uses_lines", None)
     return wf
+
+
+def _scan_raw_uses(job):
+    """Backstop for a job the parser could not model: pin-check every `uses` key token in its raw lines (block scalar
+    content included), so a step the parser read as something else is still checked. Where its structure may be
+    wrong (any reason but a folded block scalar), a line HIDDEN_USES reads as a key that may spell `uses` fails too.
+    Each failing line is a bad_uses entry of kind "raw". A false positive here is preferred over a missed step."""
+    done = job["uses_lines"] | {line for line, _ in job["bad_uses"]}
+    known = set(job["uses"]) | ({job["job_uses"]} if job["job_uses"] else set())
+    for raw in job["raw"]:
+        line = raw.strip()
+        if line in done or line.startswith("#"):
+            continue
+        bad = job["structure"] is not None and HIDDEN_USES.match(ITEM_PREFIX.sub("", line))
+        hits = list(RAW_USES.finditer(line))
+        for n, hit in enumerate(hits):
+            value = line[hit.end():hits[n + 1].start() if n + 1 < len(hits) else len(line)].strip().rstrip(",")
+            bad = bad or not value or value[0] in "|>" or (value not in known and _pin_problem(value))
+        if bad:
+            job["bad_uses"].append((line, "raw"))
+            done.add(line)
 
 
 def parse(text):
@@ -662,8 +950,7 @@ def _canonical_required_step(step, job):
 
 
 REQ_FORMS = (
-    "(a) no `if:` (or `success()`), so GitHub skips the job, and the check fails, when a need fails; "
-    "(b) `if: always()`, `${{ !cancelled() }}` or `failure()` plus a `run: |` step that fails unless every need "
+    "(b) `if: always()` plus a `run: |` step that fails unless every need "
     "succeeded: the "
     "canonical `if [ \"${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') "
     "|| contains(needs.*.result, 'skipped') }}\" = \"true\" ]; then ...; exit 1; fi` block, or the per-need "
@@ -671,32 +958,64 @@ REQ_FORMS = (
     "job but `required`, and a single step (job keys: name, needs, if, runs-on, timeout-minutes, steps) with only "
     "`env: CI_RESULT: ${{ needs.ci.result }}` that runs the same block "
     "without `skipped` and then "
-    "`if [ \"$CI_RESULT\" != \"success\" ]; then ...; exit 1; fi`")
+    "`if [ \"$CI_RESULT\" != \"success\" ]; then ...; exit 1; fi`; any other `if:` is rejected, including none "
+    "(the old form (a)), `success()`, `failure()` and `${{ !cancelled() }}`: GitHub can then skip the job, and a "
+    "skipped job reports success, even as a required check")
 
 
-# Form (c) is an exact allowlist: the `required` job may only carry these keys, and nothing in the workflow may
-# change how its single step runs (shell, runner, environment) or add another check named `required` or `ci`.
+# In every form, nothing in the workflow may change how the single check step of `required` runs (shell, runner,
+# environment): see _environment_problem. Form (c) is also an exact allowlist: the `required` job may only carry
+# these keys, and nothing may add another check named `required` or `ci`.
 AREA_REQUIRED_PROPS = {"name", "needs", "if", "runs-on", "timeout-minutes", "steps"}
-AREA_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-AREA_ENV_DENY = re.compile(r"^(BASH_|BASHOPTS$|SHELLOPTS$|ENV$|PATH$|IFS$|PS4$|GLOBIGNORE$|CDPATH$|LD_|DOCKER_|%s$)"
-                           % AREA_GATE_VAR)
+REQ_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+REQ_ENV_DENY = re.compile(r"^(BASH_|BASHOPTS$|SHELLOPTS$|ENV$|PATH$|IFS$|PS4$|GLOBIGNORE$|CDPATH$|LD_|DOCKER_|%s$)"
+                          % AREA_GATE_VAR)
+# Job keys that change where or with which environment the check step runs.
+REQ_JOB_DENY = ("container", "env")
 
 
-def _area_problem(job, cond, wf):
-    """None when `required` (whose step is the form (c) step) and its workflow make form (c) fail closed."""
+def _environment_problem(job, wf):
+    """None when nothing in `required` (any accepted form) or its workflow can change how its check step runs."""
+    if job["dups"]:
+        return "the job has duplicate keys (%s); a parser may pick a different value" % ", ".join(job["dups"])
+    if job["runs_on"] != CANONICAL_RUNS_ON:
+        return "the job needs the canonical runs-on, even if it is allowlisted"
+    if len(job["steps"]) != 1:
+        return ("the job allows exactly one step, the check (another step could change how it runs, for example "
+                "through $GITHUB_ENV or $GITHUB_PATH)")
+    found = [k for k in REQ_JOB_DENY if k in job["props"]]
+    if found:
+        return "the job must not set %s, which can change how the check step runs" % " or ".join(
+            "`%s:`" % k for k in found)
+    if wf["defaults_shell"]:
+        return "the workflow sets `defaults.run.shell`, which changes how the check step runs"
+    bad = sorted(k for k in wf["env_keys"] if not REQ_ENV_NAME.match(k) or REQ_ENV_DENY.match(k))
+    if wf["env_unmodeled"] or bad:
+        return ("the workflow `env:` must be a block mapping of plain names that cannot change how the step runs; "
+                "found %s" % (", ".join(bad) or "an unmodeled `env:`"))
+    return None
+
+
+def _step_env_problem(job):
+    """Form (b): None unless the check step's own `env:` (the per-need form names its variables) sets a name that can
+    change how bash runs the step."""
+    bad = sorted(k for st in job["steps"] for k in st["env"] if not REQ_ENV_NAME.match(k) or REQ_ENV_DENY.match(k))
+    if bad:
+        return ("the check step sets %s in `env:`, which can change how it runs; name the variables after the needs "
+                "(for example TEST or GITLEAKS)" % ", ".join(bad))
+    return None
+
+
+def _area_problem(job, wf):
+    """None when `required` (whose step is the form (c) step, with `if: always()`) and its workflow make form (c)
+    fail closed; _environment_problem covers the shell, runner and environment."""
     jobs = wf["jobs"]
-    if cond != "always()":
-        return "the area-aware form needs `if: always()` on the job, not `if: %s`" % cond
     extra = sorted(job["props"] - AREA_REQUIRED_PROPS)
     if extra:
         return "the area-aware form allows only %s on the job; found %s" % (
             ", ".join(sorted(AREA_REQUIRED_PROPS)), ", ".join(extra))
     if job["name"] is not None and job["name"] != "required":  # its other aliases are reported for every form
         return "the area-aware form keeps the check name `required` (no other `name:`)"
-    if job["dups"] or job["runs_on"] != CANONICAL_RUNS_ON:
-        return "the area-aware form needs the canonical runs-on and no duplicate keys"
-    if len(job["steps"]) != 1:
-        return "the area-aware form allows exactly one step (another step could change how the check runs)"
     if AREA_GATE not in job["needs"]:
         return "the area-aware form needs the gate job `%s` among the needs" % AREA_GATE
     for other_id, other in jobs.items():
@@ -716,12 +1035,6 @@ def _area_problem(job, cond, wf):
     if unjudged:
         return ("the area-aware gate `%s` must need every job but `required`, or a skipped job it does not "
                 "judge passes; missing: %s" % (AREA_GATE, ", ".join(unjudged)))
-    if wf["defaults_shell"]:
-        return "the area-aware form does not allow a workflow `defaults.run.shell`"
-    bad = sorted(k for k in wf["env_keys"] if not AREA_ENV_NAME.match(k) or AREA_ENV_DENY.match(k))
-    if wf["env_unmodeled"] or bad:
-        return ("the workflow `env:` must be a block mapping of plain names that cannot change how the step runs; "
-                "found %s" % (", ".join(bad) or "an unmodeled `env:`"))
     return None
 
 
@@ -730,14 +1043,16 @@ def _required_problem(job, wf):
     if problem:
         return problem
     cond = None if job["if"] is None else _expr(job["if"])
-    if cond is None or cond in JOB_SAFE_IF - {"always()"}:
-        return None  # GitHub skips the job (the check fails) when a need fails
-    if cond not in ("always()", "!cancelled()", "failure()"):
+    if cond in REQ_SKIPPED_IF:
+        return ("%s GitHub skips the job %s, and a skipped job reports success, so the check would pass; use "
+                "`if: always()` and a step that fails unless every need succeeded; accepted forms: %s"
+                % ("without an `if:`" if cond is None else "with `if: %s`" % cond, REQ_SKIPPED_IF[cond], REQ_FORMS))
+    if cond not in REQ_RUNS_IF:
         return "the job has an `if:` that can skip it; accepted forms: %s" % REQ_FORMS
     if any(_canonical_required_step(s, job) for s in job["steps"]):
-        return None
+        return _environment_problem(job, wf) or _step_env_problem(job)
     if any(_area_gate_step(s) for s in job["steps"]):
-        return _area_problem(job, cond, wf)
+        return _area_problem(job, wf) or _environment_problem(job, wf)
     return ("with `if: %s` the job runs even when a needed job failed, so it needs a step that fails then; "
             "accepted forms: %s" % (cond, REQ_FORMS))
 
@@ -821,6 +1136,37 @@ def check_gitleaks_local(root, report, central_dir=None, repo_name=None):
                    % (" or ".join(local), repo_name))
 
 
+# The keys GitHub supports on a job that calls a reusable workflow (its documented list); a job with a job-level
+# `uses:` and any other key (`steps:`, `runs-on:`, ...) is not what this check read.
+CALL_KEYS = {"name", "uses", "with", "secrets", "strategy", "needs", "if", "concurrency", "permissions", "cache-mode"}
+
+
+def _check_call(job_id, job, key, rel, report, public, allow):
+    """The checks of a job with a job-level `uses:` (a reusable workflow call), which has no runs-on of its own."""
+    problem = _pin_problem(job["job_uses"])
+    if problem:
+        report.add("pinned-actions", "FAIL", rel, "%s calls a reusable workflow: %s" % (job_id, problem))
+    if public and not _public_call_ok(job["job_uses"]):
+        report.add("runs-on", "FAIL", rel, "%s: public repositories must never reach the self-hosted "
+                   "runners: a called reusable workflow chooses its own runners, so only the central "
+                   "workflow or a local ./.github/workflows file may be called" % job_id)
+    extra = sorted(job["props"] - CALL_KEYS) + (["steps"] if job["steps"] and "steps" not in job["props"] else [])
+    if extra or job["uses"]:
+        report.add("workflow-parse", "FAIL", rel, "%s calls a reusable workflow (a job-level `uses:`) but also has %s; "
+                   "GitHub supports only %s on a job that calls a reusable workflow, so this check cannot tell what "
+                   "the job runs (it cannot be allowlisted); keep either the call with only those keys, or runs-on "
+                   "and steps" % (job_id, ", ".join("`%s:`" % k for k in extra) or "a step `uses:`",
+                                  ", ".join(sorted(CALL_KEYS))))
+    if job["structure"]:  # a folded block scalar alone leaves the call modeled, as a literal one would
+        reason = "cannot model this job (%s)" % job["structure"]
+        if public:
+            report.add("runs-on", "FAIL", rel, "%s: public repositories must never reach the self-hosted runners: %s, "
+                       "so the workflow it calls cannot be confirmed; rewrite it in block style" % (job_id, reason))
+        elif key not in allow:
+            report.add("runs-on", "FAIL", rel, "%s: %s; rewrite it in block style or list '%s' in "
+                       ".github/standards-allow.yml with a reason" % (job_id, reason, key))
+
+
 def check_workflows(root, report, public=True):
     root = Path(root)
     wf_dir = root / ".github/workflows"
@@ -845,9 +1191,9 @@ def check_workflows(root, report, public=True):
         jobs, notes = wf["jobs"], wf["notes"]
         for note in notes:
             report.add("workflow-parse", "FAIL", rel, "%s; rewrite it in block style (it cannot be allowlisted)" % note)
-        if not jobs and has_jobs_key(text):
-            report.add("workflow-parse", "FAIL", rel,
-                       "found 'jobs:' but could not parse any job; rewrite the file in block style")
+        if not jobs:
+            report.add("workflow-parse", "FAIL", rel, "found no job this check can read (a workflow needs `jobs:` "
+                       "as a block mapping with at least one job); rewrite the file in block style")
         for msg in _needs_problems(jobs):
             report.add("workflow-parse", "FAIL", rel, "%s (GitHub rejects the workflow, so none of it runs)" % msg)
         if path.name == "standards.yml":
@@ -863,14 +1209,25 @@ def check_workflows(root, report, public=True):
             for d in job["dups"] + [d for s in job["steps"] for d in s["dups"]]:
                 report.add("workflow-parse", "FAIL", rel, "%s: duplicate key '%s' (parsers may pick different "
                            "values); keep one" % (job_id, d))
-            if job["job_uses"]:
-                problem = _pin_problem(job["job_uses"])
+            for line, kind in job["bad_uses"]:  # never allowlisted: the pin of an unread `uses:` cannot be checked
+                if kind == "raw":
+                    report.add("pinned-actions", "FAIL", rel, "%s cannot be modeled (%s), so every `uses:` token in "
+                               "its lines (run scripts included) is pin-checked, and this line is not a pinned `uses:` "
+                               "this check can read (%r); rewrite the job in block style"
+                               % (job_id, job["reason"], line))
+                    continue
+                what = {"value": "a `uses:` that is not a one-line value this check can read",
+                        "key": "a line this check cannot read as a plain `uses:` key, so a pin there cannot be checked",
+                        "input": "a `uses:` under `with:` or `env:` in a job this check cannot model, so it may be a "
+                                 "step whose pin cannot be checked"}[kind]
+                report.add("pinned-actions", "FAIL", rel, "%s has %s (%r); write `uses: owner/repo@<40-hex sha> # "
+                           "vX.Y.Z` as a plain key on one line" % (job_id, what, line))
+            for ref in job["uses"]:  # every job, one that calls a reusable workflow included
+                problem = _pin_problem(ref)
                 if problem:
-                    report.add("pinned-actions", "FAIL", rel, "%s calls a reusable workflow: %s" % (job_id, problem))
-                if public and not _public_call_ok(job["job_uses"]):
-                    report.add("runs-on", "FAIL", rel, "%s: public repositories must never reach the self-hosted "
-                               "runners: a called reusable workflow chooses its own runners, so only the central "
-                               "workflow or a local ./.github/workflows file may be called" % job_id)
+                    report.add("pinned-actions", "FAIL", rel, "%s uses %s (%s)" % (job_id, ref, problem))
+            if job["job_uses"]:
+                _check_call(job_id, job, key, rel, report, public, allow)
                 continue
             if public:
                 public_problem = _public_runs_on_problem(job)
@@ -890,10 +1247,6 @@ def check_workflows(root, report, public=True):
                            ".github/standards-allow.yml with a reason" % (job_id, reason, key))
             elif job["runs_on"] != CANONICAL_RUNS_ON and not reason and not job["unparsed"] and key not in allow:
                 report.add("runs-on", "FAIL", rel, "%s does not use the canonical runs-on" % job_id)
-            for ref in job["uses"]:
-                problem = _pin_problem(ref)
-                if problem:
-                    report.add("pinned-actions", "FAIL", rel, "%s uses %s (%s)" % (job_id, ref, problem))
             valid, problem = _gitleaks_job(job, wf_problem)
             if valid:
                 has_gitleaks = True
